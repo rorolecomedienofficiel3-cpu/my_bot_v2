@@ -420,7 +420,7 @@ API_HASH_HERE = ""           # API Hash من my.telegram.org
 OWNER_ID_HERE = ""           # رقم حسابك الرقمي على تيليجرام (أرقام)
 STORAGE_CHANNELS_HERE = ""   # قناة/قنوات المخزن، مثال: "@movies_storage" — ولو أكثر من وحدة افصل بفاصلة
 AI_API_KEY_HERE = ""         # اختياري: مفتاح ذكاء اصطناعي (OpenAI) حتى يولّد البوت وصفًا للأفلام المجهولة — اتركه فارغًا إذا ما عندك
-CHANNEL_LINK_HERE = "https://t.me/v9v16"       # ⭐ رابط قناتك أنت (مثل https://t.me/mychannel) — الاستبدال/الحقوق: يحلّ محل روابط ويوزرات القنوات الأخرى بكابشن الأفلام المُرسلة
+CHANNEL_LINK_HERE = ""       # ⭐ رابط قناتك أنت (مثل https://t.me/mychannel) — الاستبدال/الحقوق: يحلّ محل روابط ويوزرات القنوات الأخرى بكابشن الأفلام المُرسلة
 ANNOUNCE_CHANNEL_HERE = ""   # اختياري: قناة «جديد المكتبة» للنشر الاختياري من لوحة الإدارة — يوزر القناة مثل "@mychannel" أو رقمها -100... (لازم البوت يكون مشرف بيها بصلاحية نشر) — اتركها فارغة لتعطيل النشر
 EMOJI_PRIMARY_HERE = "4958664490557112996"   # إيموجي نتفليكس — للأزرار الزرقاء عامة (و زر اشتراك VIP)
 EMOJI_SUCCESS_HERE = "5251595639694848975"   # علامة الصح ✓ — للأزرار الخضراء (تأكيد/إضافة)
@@ -484,7 +484,7 @@ EMOJI_TEXT_MAP_HERE = {
   "🧹": "5891071937416795775", "🧪": "5891071937416795775",
   "🚀": "4958664490557112996",
 }
-VIP_PRICE_HERE = 60          # سعر اشتراك VIP بنجوم تيليجرام (Telegram Stars) بالشهر
+VIP_PRICE_HERE = 25          # سعر اشتراك VIP بنجوم تيليجرام (Telegram Stars) بالشهر
 VIP_DAYS_HERE = 30           # مدة اشتراك VIP بالأيام
 PHOTO_SEARCH_FREE_WEEKLY_HERE = 2   # محاولات البحث بالصورة (التعرف بالذكاء) أسبوعيًا للمستخدم العادي — VIP بلا حدود (قرار المالك 2026-11-11: محاولتان بدل ٣)
 DAILY_BONUS_POINTS_HERE = 3   # نقاط مكافأة الدخول اليومية (مرة كل يوم من صفحة «VIP مجاني»)
@@ -2282,6 +2282,31 @@ def ai_usage_bump(user_id):
 def required_channels():
     return db.execute("SELECT * FROM required_channels ORDER BY title").fetchall()
 
+
+def forced_sub_stats():
+    """How many users the forced-subscription gate has verified:
+    total, today (Baghdad day), last 7 and last 30 days. One row per
+    user at their first successful pass (sub_verified)."""
+    now_utc = datetime.now(timezone.utc)
+    baghdad = timezone(timedelta(hours=3))
+    today_start = now_utc.astimezone(baghdad).replace(
+        hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    def _count(since=None):
+        try:
+            if since is None:
+                return db.execute("SELECT COUNT(*) FROM sub_verified").fetchone()[0]
+            return db.execute(
+                "SELECT COUNT(*) FROM sub_verified WHERE first_passed_at>=?",
+                (since.isoformat(),)).fetchone()[0]
+        except Exception:
+            return 0
+    return {
+        "total": _count(),
+        "today": _count(today_start),
+        "week": _count(now_utc - timedelta(days=7)),
+        "month": _count(now_utc - timedelta(days=30)),
+    }
+
 async def check_subscription(user_id, context):
     """Return True only when the user belongs to every required channel."""
     # Owner and supervisors keep the existing subscription bypass.
@@ -2595,7 +2620,6 @@ def score_result(query, row):
 
     title_coverage = len(q_set & title_tokens) / len(q_set)
     title_precision = len(q_set & title_tokens) / max(1, len(title_tokens))
-    title_seq = SequenceMatcher(None, q, title).ratio() if title else 0.0
 
     # Typo-tolerant token matching: "Lantrens" can still match "Lanterns".
     # Very short words need a stricter threshold to avoid unrelated matches.
@@ -2608,38 +2632,59 @@ def score_result(query, row):
                 matched += 1
                 continue
             threshold = 0.82 if len(token) <= 3 else 0.70
-            best_ratio = max((SequenceMatcher(None, token, candidate).ratio()
-                              for candidate in candidate_tokens), default=0.0)
+            # Length bound: ratio can never exceed 2*min/(la+lb), so
+            # candidates outside it cannot reach the threshold and the
+            # SequenceMatcher call is skipped — same matched count,
+            # far fewer comparisons against long captions (v102 speed).
+            lt = len(token)
+            best_ratio = 0.0
+            for candidate in candidate_tokens:
+                lc = len(candidate)
+                if 2 * min(lt, lc) < threshold * (lt + lc):
+                    continue
+                r = SequenceMatcher(None, token, candidate).ratio()
+                if r > best_ratio:
+                    best_ratio = r
+                    if best_ratio >= threshold:
+                        break
             if best_ratio >= threshold:
                 matched += 1
         return matched / len(query_tokens)
 
     fuzzy_title_coverage = fuzzy_token_coverage(q_tokens, list(title_tokens))
-    title_score = max(title_seq * 0.90, title_coverage * 0.92,
-                      title_coverage * 0.76 + title_precision * 0.20,
-                      fuzzy_title_coverage * 0.86)
+    _title_other = max(title_coverage * 0.92,
+                       title_coverage * 0.76 + title_precision * 0.20,
+                       fuzzy_title_coverage * 0.86)
+    # title_seq*0.90 can only win when the rest is below 0.90.
+    title_seq = SequenceMatcher(None, q, title).ratio() if title and _title_other < 0.90 else 0.0
+    title_score = max(title_seq * 0.90, _title_other)
 
     # Caption is treated as a searchable document. Coverage is query-oriented,
     # so a short query that occurs in a long description is not unfairly penalized.
     cap_coverage = len(q_set & cap_set) / len(q_set)
     cap_precision = len(q_set & cap_set) / max(1, len(cap_set))
     phrase_score = 1.0 if q and q in caption else 0.0
-    # For long natural-language queries, compare against caption windows rather
-    # than the entire multi-paragraph caption.
+    fuzzy_caption_coverage = fuzzy_token_coverage(q_tokens, cap_set)
+    _cap_other = max(phrase_score * 0.96,
+                     cap_coverage * 0.84,
+                     cap_coverage * 0.70 + cap_precision * 0.10,
+                     fuzzy_caption_coverage * 0.78)
+    # The caption-window SequenceMatcher is the priciest call in scoring;
+    # seq_score*0.76 can only win when the rest is below 0.76, so it is
+    # skipped otherwise — identical score, much less work (v102 speed).
     seq_score = 0.0
-    if caption:
+    if caption and _cap_other < 0.76:
+        # For long natural-language queries, compare against caption
+        # windows rather than the entire multi-paragraph caption.
         if len(q) <= 100:
             seq_score = SequenceMatcher(None, q, caption[:max(len(q) * 3, 250)]).ratio()
         else:
             q_short = q[:140]
             for pos in range(0, min(len(caption), 1800), 80):
                 seq_score = max(seq_score, SequenceMatcher(None, q_short, caption[pos:pos + len(q_short) * 2]).ratio())
-    fuzzy_caption_coverage = fuzzy_token_coverage(q_tokens, cap_set)
-    caption_score = max(phrase_score * 0.96,
-                        cap_coverage * 0.84,
-                        cap_coverage * 0.70 + cap_precision * 0.10,
-                        fuzzy_caption_coverage * 0.78,
-                        seq_score * 0.76)
+                if seq_score >= 1.0:
+                    break
+    caption_score = max(_cap_other, seq_score * 0.76)
 
     # A query that looks like a title should prioritize titles. Longer queries
     # usually describe plot/genre and should prioritize the full description.
@@ -3881,7 +3926,7 @@ def suggest_similar_titles(text, limit=5, _force_full=False):
         JOIN sources s ON s.source_id=m.source_id
         WHERE s.active=1 ORDER BY m.message_id DESC""").fetchall()
     ranked = []
-    seen = set()
+    seen = {}
     for row in rows:
         raw_title = str(row["title"] or "").strip()
         if not raw_title:
@@ -3902,7 +3947,6 @@ def suggest_similar_titles(text, limit=5, _force_full=False):
         candidate_tokens = _word_tokens(candidate)
         if not candidate_tokens:
             continue
-        seq = SequenceMatcher(None, q, candidate).ratio()
         overlap = len(set(q_tokens) & set(candidate_tokens)) / max(1, len(set(q_tokens)))
         fuzzy_matches = 0
         for token in set(q_tokens):
@@ -3910,10 +3954,21 @@ def suggest_similar_titles(text, limit=5, _force_full=False):
                 fuzzy_matches += 1
                 continue
             threshold = 0.82 if len(token) <= 3 else 0.58
-            if max((SequenceMatcher(None, token, ct).ratio() for ct in candidate_tokens), default=0) >= threshold:
-                fuzzy_matches += 1
+            lt = len(token)
+            for ct in candidate_tokens:
+                lc = len(ct)
+                if 2 * min(lt, lc) < threshold * (lt + lc):
+                    continue
+                if SequenceMatcher(None, token, ct).ratio() >= threshold:
+                    fuzzy_matches += 1
+                    break
         fuzzy_coverage = fuzzy_matches / max(1, len(set(q_tokens)))
-        score = max(seq, overlap * 0.82, fuzzy_coverage * 0.78)
+        _other = max(overlap * 0.82, fuzzy_coverage * 0.78)
+        # seq can only raise the score past _other when its length bound
+        # does; otherwise the SequenceMatcher call changes nothing.
+        _bound = 2 * min(len(q), len(candidate)) / max(1, len(q) + len(candidate))
+        seq = SequenceMatcher(None, q, candidate).ratio() if _bound > _other else 0.0
+        score = max(seq, _other)
 
         # Short queries need a reasonable direct similarity; longer queries can
         # rely on matching most of their words even if their order differs.
@@ -3923,11 +3978,23 @@ def suggest_similar_titles(text, limit=5, _force_full=False):
         if score < threshold:
             continue
 
-        key = ("series", normalize(display_title)) if ep else ("title", normalize(display_title))
+        # One entry per WORK: a poster post and the film post of the
+        # same movie share a group key even when their stored titles
+        # differ («Me Before You» vs «Me Before You 2016 1080p»), so
+        # they can no longer appear as two same-name choices — and the
+        # film post, never the poster alone, anchors the entry.
+        if ep:
+            key = ("series", normalize(display_title))
+        else:
+            _gk = _movie_group_key(display_title)
+            key = ("movie", _gk) if _gk else ("title", normalize(display_title))
         if key in seen:
+            _idx = seen[key]
+            if ranked[_idx][1]["media_type"] == "photo" and row["media_type"] in ("video", "document"):
+                ranked[_idx] = (max(ranked[_idx][0], score), row, display_title, key)
             continue
-        seen.add(key)
-        ranked.append((score, row, display_title))
+        seen[key] = len(ranked)
+        ranked.append((score, row, display_title, key))
 
     ranked.sort(key=lambda item: item[0], reverse=True)
     if not ranked and _suggest_pool:
@@ -3936,8 +4003,7 @@ def suggest_similar_titles(text, limit=5, _force_full=False):
         return _suggest_full_scan(text, limit)
     output = []
     final_seen = set()
-    for score, row, display_title in ranked:
-        key = normalize(display_title)
+    for score, row, display_title, key in ranked:
         if key in final_seen:
             continue
         final_seen.add(key)
@@ -3966,10 +4032,45 @@ def _title_match_key(value):
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+def _display_title(title):
+    """Clean name for buttons and pick lists: the stored title minus
+    release noise (quality/codec/source tags, «فلم/مسلسل» prefixes,
+    bracketed group tags, dot/underscore separators), so a suggestion
+    shows the work's real name instead of the storage post's raw line
+    (owner's report 2026-12-11: «الاسم ما يكتبه صح»). The year stays —
+    it tells remakes apart."""
+    t = str(title or "").strip()
+    t = re.sub(r"\[[^\]]*\]", " ", t)
+    t = re.sub(r"[._]+", " ", t)
+    t = re.sub(_GROUP_STRIP.pattern, " ", t, flags=re.IGNORECASE)
+    t = re.sub(r"\b(?:فلم|مسلسل)\b", " ", t)
+    t = re.sub(r"\s+", " ", t).strip(" -–—:|•·")
+    return t or str(title or "").strip()
+
+
+def _result_work_key(item):
+    """Identity of the WORK a search result belongs to: a series by
+    its series name, a movie by its group key."""
+    title = item.get("title", "") or ""
+    if item.get("is_episode"):
+        ep = parse_episode(title, "")
+        if ep:
+            return ("series", normalize(ep["series"]))
+    gk = _movie_group_key(title)
+    return ("movie", gk) if gk else ("title", normalize(title))
+
+
+def _same_work(a, b):
+    ka, kb = _result_work_key(a), _result_work_key(b)
+    if ka == kb:
+        return True
+    return ka[0] == kb[0] == "movie" and _group_keys_match(ka[1], kb[1])
+
+
 def title_suggestion_keyboard(results):
     buttons = []
     for item in results:
-        label = str(item.get("title") or "نتيجة")[:52]
+        label = _display_title(item.get("title") or "نتيجة")[:52]
         buttons.append([InlineKeyboardButton(f"🎬 {label}", callback_data=f"open:{item['source_id']}:{item['message_id']}")])
     buttons.append([InlineKeyboardButton("🔎 جرّب اسمًا آخر", callback_data="user_search")])
     buttons.append([InlineKeyboardButton("⬅️ القائمة", callback_data="user_menu")])
@@ -4006,12 +4107,38 @@ def _edit_le1(a, b):
     return True
 
 
+def _edit_le2(a, b):
+    """True when a and b differ by at most two edits (substitution,
+    insertion, deletion). Bounded DP with early exit — only ever called
+    on long title words, where two typos are still unmistakably the
+    same word («avanjers» -> «avengers»)."""
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 2:
+        return False
+    prev = list(range(lb + 1))
+    for i in range(1, la + 1):
+        cur = [i] + [0] * lb
+        row_min = cur[0]
+        ai = a[i - 1]
+        for j in range(1, lb + 1):
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1,
+                         prev[j - 1] + (0 if ai == b[j - 1] else 1))
+            if cur[j] < row_min:
+                row_min = cur[j]
+        if row_min > 2:
+            return False
+        prev = cur
+    return prev[lb] <= 2
+
+
 def _title_typo_match(q, title):
     """Every query word (3+ letters) appears in the title either exactly
-    or with a single-letter mistake — «خطأ بحرف واحد». Short words must
-    match exactly; longer words may be one edit away (or a near-identical
-    spelling). This is the confident-typo signal: the handlers open such
-    a match directly instead of doubting it with suggestions."""
+    or with a spelling mistake. Short words must match exactly; words of
+    4-6 letters may be one edit away; long words (7+) may be TWO edits
+    away (v102, his pick «أخطاء أكثر») — «avanjers» still opens
+    «Avengers» directly, while a short title is never guessed from two
+    wrong letters. This is the confident-typo signal: the handlers open
+    such a match directly instead of doubting it with suggestions."""
     qt = [t for t in _word_tokens(q) if len(t) >= 3]
     if not qt:
         return False
@@ -4022,9 +4149,28 @@ def _title_typo_match(q, title):
     for tok in qt:
         if tok in tt_set:
             continue
-        if len(tok) >= 4 and any(_edit_le1(tok, cand) or SequenceMatcher(None, tok, cand).ratio() >= 0.84 for cand in tt):
-            continue
-        return False
+        lt = len(tok)
+        if lt < 4:
+            return False
+        matched = False
+        for cand in tt:
+            lc = len(cand)
+            if lt >= 7:
+                if abs(lt - lc) <= 2 and _edit_le2(tok, cand):
+                    matched = True
+                    break
+                if 2 * min(lt, lc) >= 0.80 * (lt + lc) and SequenceMatcher(None, tok, cand).ratio() >= 0.80:
+                    matched = True
+                    break
+            else:
+                if abs(lt - lc) <= 1 and _edit_le1(tok, cand):
+                    matched = True
+                    break
+                if 2 * min(lt, lc) >= 0.84 * (lt + lc) and SequenceMatcher(None, tok, cand).ratio() >= 0.84:
+                    matched = True
+                    break
+        if not matched:
+            return False
     return True
 
 
@@ -4057,6 +4203,14 @@ def _name_skeleton(token):
     return t
 
 
+@lru_cache(maxsize=8192)
+def _title_skeletons(title):
+    """Cached skeleton list of one stored title — the Arabic-name scan
+    touches every title, and recomputing skeletons per query was pure
+    repeat work (v102 speed). Pure function of the title string."""
+    return tuple(s for s in (_name_skeleton(t) for t in _word_tokens(title)) if s)
+
+
 def _arabic_title_match(latin_q, title):
     """Every word of the latinized Arabic query skeleton-matches a
     title word (one skeleton edit allowed). Sound-alike names match;
@@ -4065,7 +4219,7 @@ def _arabic_title_match(latin_q, title):
     qt = [t for t in _word_tokens(latin_q) if len(t) >= 2]
     if not qt:
         return False
-    skels = [s for s in (_name_skeleton(t) for t in _word_tokens(title)) if s]
+    skels = _title_skeletons(title)
     if not skels:
         return False
     for tok in qt:
@@ -4110,7 +4264,10 @@ def search_movies(text, limit=8):
         title_phrase = bool(q and q in title)
         caption_phrase = bool(q and q in caption)
         ar_match = bool(latin_q) and _arabic_title_match(latin_q, title)
-        title_typo_match = bool(title and _title_typo_match(q, title)) or bool(title and len(q) >= 4 and SequenceMatcher(None, q, title).ratio() >= 0.70) or ar_match
+        title_typo_match = bool(title and _title_typo_match(q, title)) or bool(
+            title and len(q) >= 4
+            and 2 * min(len(q), len(title)) >= 0.70 * (len(q) + len(title))
+            and SequenceMatcher(None, q, title).ratio() >= 0.70) or ar_match
         # Long descriptions are allowed to match even if the title is different;
         # typo-tolerant title matching lets a single misspelled name pass the gate.
         # The expensive full scoring runs only when one of these cheap gate
@@ -4136,26 +4293,41 @@ def search_movies(text, limit=8):
         elif ep:
             key = ("series", normalize(ep["series"]))
         else:
-            key = ("title", normalize(row["title"]))
+            # One result per movie: poster and film posts of the same
+            # work group together even when their stored titles differ
+            # by year/quality tags — raw-title keys let both through
+            # as two same-name choices, one of them poster-only
+            # (owner's report 2026-12-11).
+            _gk = _movie_group_key(row["title"])
+            key = ("movie", _gk) if _gk else ("title", normalize(row["title"]))
+            if key[0] == "movie" and key not in seen:
+                for _k2 in seen:
+                    if _k2[0] == "movie" and _group_keys_match(_k2[1], key[1]):
+                        key = _k2
+                        break
+        # The face of a merged result: the film post, never the poster
+        # alone; among film copies the cleanest title (fewest leftover
+        # release tokens — «Dune Part Two» over «Dune.Part.Two.FGT»),
+        # then the best written quality.
+        _q = detect_quality(row["title"], row["caption"] or "")
+        _rank = (1 if row["media_type"] == "photo" else 0,
+                 len(_movie_group_key(row["title"]).split()),
+                 _QUALITY_ORDER.index(_q) if _q in _QUALITY_ORDER else 99)
         if key in seen:
-            # A poster photo is never the face of a result when the film
-            # itself sits in the same group/title: swap the anchor to the
-            # video/document post, so opening the result sends the movie
-            # (poster riding along) instead of the poster alone.
             idx = seen[key]
-            if out[idx].get("_media") == "photo" and row["media_type"] in ("video", "document"):
+            if _rank < out[idx].get("_rank", (9, 99, 99)):
                 out[idx].update({"source_id": row["source_id"], "message_id": row["message_id"],
                                  "title": row["title"], "is_episode": bool(ep), "typo": typo_flag,
-                                 "_media": row["media_type"]})
+                                 "_rank": _rank})
             continue
         seen[key] = len(out)
         # Do not expose source/channel names to users.
         out.append({"source_id": row["source_id"], "message_id": row["message_id"], "title": row["title"], "score": score,
-                    "is_episode": bool(ep), "typo": typo_flag, "_media": row["media_type"]})
+                    "is_episode": bool(ep), "typo": typo_flag, "_rank": _rank})
         if len(out) >= limit:
             break
     for item in out:
-        item.pop("_media", None)
+        item.pop("_rank", None)
     return out
 
 # ---------- Smart bilingual content information (TVmaze + indexed captions) ----------
@@ -4521,7 +4693,7 @@ def _named_title_hit(text):
         return None
     g = _movie_group_key(text)
     for r in rs:
-        if g and _movie_group_key(r.get("title", "")) == g:
+        if g and _group_keys_match(_movie_group_key(r.get("title", "")), g):
             return r
     return rs[0] if rs[0].get("typo") else None
 
@@ -4786,6 +4958,30 @@ async def _present_genre_picks(update, context, uid, query, picks):
     return await update.effective_message.reply_text("\n".join(_lines), reply_markup=InlineKeyboardMarkup(_btns))
 
 
+def _ai_named_store_hit(title):
+    """Verify one AI-proposed name against the store (his idea,
+    2026-12-12: «الذكاء يساعد بأسماء ويدور بمخزن»): the AI proposes
+    real film/series names fitting the wish, and only a confident
+    store match — exact work identity or confident typo, never a
+    poster alone — is ever shown. A name the store does not have is
+    dropped silently; availability is never invented."""
+    hit = _named_title_hit(str(title or "").strip())
+    if not hit:
+        return None
+    try:
+        row = db.execute("SELECT media_type FROM messages WHERE source_id=? AND message_id=?",
+                         (hit["source_id"], hit["message_id"])).fetchone()
+        if row and row[0] == "photo":
+            return None
+    except Exception:
+        pass
+    if hit.get("is_episode"):
+        ep = parse_episode(hit["title"], "")
+        if ep:
+            hit = {**hit, "title": ep["series"]}
+    return hit
+
+
 async def smart_recommend_ai(wish, limit=5, exclude=frozenset(), history=None, refine="", lang="ar"):
     """AI layer on top of smart_recommend (idea: taste finder wired to AI).
     1) AI reads the wish (plus this chat's earlier wishes/refinements) and
@@ -4806,11 +5002,39 @@ async def smart_recommend_ai(wish, limit=5, exclude=frozenset(), history=None, r
         "حلل طلب مستخدم يبحث عن فلم أو مسلسل على ذوقه، وأعد JSON فقط:\n"
         f"الطلب: «{wish}»{hist}\n"
         'المطلوب JSON: {"genres": [من: أكشن، رعب، كوميديا، دراما، جريمة، خيال علمي، رومانسي، إثارة، مغامرات، عائلي، تاريخي، أنمي], '
-        '"keywords": [كلمات بحث حرة عربي/إنجليزي عن الموضوع], "note": "جملة وحدة تلخص فهمك لذوق المستخدم"}' + _lang_note)
+        '"keywords": [كلمات بحث حرة عربي/إنجليزي عن الموضوع], '
+        '"titles": [{"t": "اسم عمل حقيقي مشهور يناسب الطلب، بالعنوان الأصلي الإنجليزي مع سنة الإنتاج", "r": "سبب قصير ليش يناسبه"}], '
+        '"note": "جملة وحدة تلخص فهمك لذوق المستخدم"} '
+        'بـtitles اذكر لحد ١٢ عملًا حقيقيًا معروفًا يناسب الطلب فعلًا (مسلسلات إذا طلب مسلسلًا) — أسماء حقيقية فقط، لا تخترع أسماء.' + _lang_note)
     profile = _ai_json(profile_raw) or {}
     genres = [str(g) for g in (profile.get("genres") or [])][:4]
     keywords = [str(k) for k in (profile.get("keywords") or [])][:6]
     note = str(profile.get("note") or "").strip()[:200]
+    # AI-proposed names, verified one by one against the store.
+    named, named_reasons, _named_keys, _named_works = [], {}, set(), []
+    for _item in (profile.get("titles") or [])[:12]:
+        if isinstance(_item, dict):
+            _t = str(_item.get("t") or _item.get("title") or "").strip()
+            _r = str(_item.get("r") or _item.get("reason") or "").strip()[:120]
+        else:
+            _t, _r = str(_item or "").strip(), ""
+        if len(_t) < 2:
+            continue
+        _hit = _ai_named_store_hit(_t)
+        if not _hit:
+            continue
+        _key = f"{_hit['source_id']}:{_hit['message_id']}"
+        if _key in exclude or _key in _named_keys:
+            continue
+        if any(_same_work(_hit, _w) for _w in _named_works):
+            continue
+        _named_keys.add(_key)
+        _named_works.append(_hit)
+        named.append(_hit)
+        if _r:
+            named_reasons[_key] = _r
+        if len(named) >= limit:
+            break
     pool_query = " ".join([wish] + genres + keywords)
     cands = smart_recommend(pool_query, limit=30, exclude=exclude)
     if len(cands) < limit:
@@ -4820,7 +5044,7 @@ async def smart_recommend_ai(wish, limit=5, exclude=frozenset(), history=None, r
             if k not in seenk:
                 cands.append(r); seenk.add(k)
     if not cands:
-        return ([], {}, note)
+        return (named[:limit], named_reasons, note)
     listing = []
     for i, r in enumerate(cands[:25]):
         cap = ""
@@ -4857,7 +5081,20 @@ async def smart_recommend_ai(wish, limit=5, exclude=frozenset(), history=None, r
             break
     if not picks:
         picks = list(range(min(limit, len(cands))))
-    return ([cands[i] for i in picks], reasons, note)
+    # Store-verified AI names lead; the reranked store picks fill the
+    # rest. One work never appears twice.
+    merged, _merged_keys = list(named), set(_named_keys)
+    for i in picks:
+        _key = f"{cands[i]['source_id']}:{cands[i]['message_id']}"
+        if _key in _merged_keys:
+            continue
+        if any(_same_work(cands[i], _w) for _w in merged):
+            continue
+        _merged_keys.add(_key)
+        merged.append(cands[i])
+        if len(merged) >= limit:
+            break
+    return (merged[:limit], {**reasons, **named_reasons}, note)
 
 
 def _fetch_ai_description_sync(title, year, genres, fields):
@@ -5261,6 +5498,16 @@ def _group_keys_match(k1, k2):
     different work and never matches."""
     if k1 == k2:
         return True
+    # A leading number/time in the name («3:10 to Yuma», «12 Monkeys»)
+    # is part of the title, but storage posts often drop it («to
+    # Yuma»): extra LEADING numeric tokens still mean the same work.
+    # A trailing number is a sequel («It 2») and never forgives.
+    _t1, _t2 = k1.split(), k2.split()
+    if _t1 and _t2 and len(_t1) != len(_t2):
+        _long, _short = (_t1, _t2) if len(_t1) > len(_t2) else (_t2, _t1)
+        _extra = _long[:len(_long) - len(_short)]
+        if _long[len(_extra):] == _short and all(t.isdigit() for t in _extra):
+            return True
     if len(k1.split()) < 2 or len(k2.split()) < 2:
         # A one-token title («Heat») forgives nothing: any extra word
         # is a different movie («City Heat»), not a release suffix.
@@ -5587,7 +5834,7 @@ async def _backfill_group_meta(source_id, message_id):
     except Exception as exc:
         print(f"[META BACKFILL] {exc!r}")
 
-async def deliver_movie(chat_id, source_id, message_id, context, user_id=None):
+async def deliver_movie(chat_id, source_id, message_id, context, user_id=None, direct=False):
     """Quality gate: if the movie exists in several qualities, let the
     user pick; with a single copy, send it straight away. A quality
     this user already received (same movie + same quality, even from
@@ -5606,6 +5853,22 @@ async def deliver_movie(chat_id, source_id, message_id, context, user_id=None):
             _bf_seen.add(_bk)
             await _backfill_group_meta(_r0["source_id"], _r0["message_id"])
         copies = quality_copies(source_id, message_id) or copies
+    if direct and copies and user_id:
+        # The user named this film exactly: send it at once — best
+        # quality first — with no suggestion list and no quality
+        # picker in between, even when several qualities exist
+        # (owner's order 2026-12-11: «يدزه مباشر بدون اقتراحات حتى
+        # لو أكثر من دقة»). A quality this user already received is
+        # never re-sent («نفس دقة ما تندز مرتين»): the next quality
+        # goes instead, and when every quality was already delivered
+        # the picker below shows them marked «(وصلتك)».
+        _dkey = _movie_group_key(copies[0][1]["title"])
+        for _dq, _dr in copies:
+            if _movie_quality_delivered(user_id, _dkey, _dq, (_dr["source_id"], _dr["message_id"])):
+                continue
+            if len(copies) > 1:
+                context.user_data["more_qualities_ref"] = (source_id, message_id)
+            return await send_original(chat_id, _dr["source_id"], _dr["message_id"], context, user_id)
     if len(copies) > 1:
         title = copies[0][1]["title"]
         key = _movie_group_key(title)
@@ -5625,7 +5888,7 @@ async def deliver_movie(chat_id, source_id, message_id, context, user_id=None):
         _sb = _share_button(await _bot_username(context), source_id, message_id, title)
         if _sb: buttons.append([_sb])
         buttons.append([InlineKeyboardButton("⬅️ القائمة", callback_data="user_menu")])
-        await context.bot.send_message(chat_id, tr(user_id, "choose_quality", title=title[:60]),
+        await context.bot.send_message(chat_id, tr(user_id, "choose_quality", title=_display_title(title)[:60]),
                                        reply_markup=InlineKeyboardMarkup(buttons))
         return True
     if len(copies) == 1 and user_id:
@@ -5744,9 +6007,20 @@ async def send_original(chat_id, source_id, message_id, context, user_id=None):
     src=source_by_id(source_id)
     if not src:
         await context.bot.send_message(chat_id, "المصدر غير موجود."); return
-    row=db.execute("SELECT grouped_id,title,caption FROM messages WHERE source_id=? AND message_id=?",(source_id,message_id)).fetchone()
+    row=db.execute("SELECT grouped_id,title,caption,media_type FROM messages WHERE source_id=? AND message_id=?",(source_id,message_id)).fetchone()
     if not row:
         await context.bot.send_message(chat_id, "المنشور غير موجود في قاعدة البيانات."); return
+    if row["media_type"] == "photo" and not parse_episode(row["title"], row["caption"] or ""):
+        # A poster post is never the delivery: opening one sent the
+        # poster alone and the film never arrived (owner's report
+        # 2026-12-11: «يدز بس بوستر وفلم ما يدزه»). Redirect to the
+        # film's best copy — the poster rides along as its album
+        # partner. A work with no film copy in the store keeps the
+        # old behaviour: the poster is all there is to send.
+        _film_copies = quality_copies(source_id, message_id)
+        if _film_copies:
+            _fr = _film_copies[0][1]
+            return await send_original(chat_id, _fr["source_id"], _fr["message_id"], context, user_id)
     ids=[message_id]
     detail = db.execute("SELECT linked_message_id,grouped_id FROM messages WHERE source_id=? AND message_id=?", (source_id, message_id)).fetchone()
     if detail and detail["linked_message_id"]:
@@ -5790,6 +6064,9 @@ async def send_original(chat_id, source_id, message_id, context, user_id=None):
             _record_movie_quality(user_id, source_id, message_id, row["title"], row["caption"] or "")
             label = "❌ إزالة من المفضلة" if is_favorite(user_id, source_id, message_id) else "⭐ أضف إلى المفضلة"
             extra_rows = [[InlineKeyboardButton(label, callback_data=f"favorite:{source_id}:{message_id}")]]
+            _mq = context.user_data.pop("more_qualities_ref", None)
+            if _mq:
+                extra_rows.append([InlineKeyboardButton("🎞 باقي الدقات", callback_data=f"open:{_mq[0]}:{_mq[1]}")])
             if not parse_episode(row["title"], row["caption"] or ""):
                 extra_rows.append([InlineKeyboardButton("📝 وصف الفلم", callback_data=f"movie_desc:{source_id}:{message_id}")])
             episode_info = parse_episode(row["title"], row["caption"] or "")
@@ -6145,7 +6422,7 @@ _ADMIN_CALLBACK_PERMS = {
     "support_list": "support",
     "announce_list": "announce", "ann_publish": "announce", "poster_prep": "announce", "work_link": "announce",
     "ann_edit_desc": "announce", "ann_edit_poster": "announce", "ann_hide": "announce",
-    "stats": "stats", "report_now": "stats",
+    "stats": "stats", "report_now": "stats", "sub_stats": "owner",
     "notify_settings": "notify",
     "supervisors": "owner", "sup_add": "owner", "sup_remove": "owner", "sup_list": "owner",
     "required_channels": "owner", "required_add": "owner", "required_remove": "owner",
@@ -6234,6 +6511,7 @@ def main_admin_kb(owner=False, uid=None):
     if owner:
         rows.extend([
           [InlineKeyboardButton("🔒 الاشتراك الإجباري",callback_data="required_channels")],
+          [InlineKeyboardButton("📥 إحصاء الاشتراك الإجباري",callback_data="sub_stats")],
           [InlineKeyboardButton("📣 إذاعة للمستخدمين",callback_data="broadcast")],
           [InlineKeyboardButton("🔎 بحث كمالك",callback_data="owner_search")],
           [InlineKeyboardButton("🧪 اختبار البوت",callback_data="self_test")],
@@ -6530,7 +6808,7 @@ async def _present_photo_query(chat_id, uid, query, context):
     )
     log_search(uid, query, 1 if (exact_choice or suggestions or (results and (results[0].get("score", 0) >= 0.78 or results[0].get("typo")))) else 0)
     if exact_choice:
-        return await deliver_movie(chat_id, exact_choice["source_id"], exact_choice["message_id"], context, uid)
+        return await deliver_movie(chat_id, exact_choice["source_id"], exact_choice["message_id"], context, uid, direct=True)
     if suggestions:
         return await context.bot.send_message(chat_id, tr(uid, "pick_exact"),
                                               reply_markup=title_suggestion_keyboard(suggestions))
@@ -6541,7 +6819,7 @@ async def _present_photo_query(chat_id, uid, query, context):
     if best.get("score", 0) < 0.78 and not best.get("typo"):
         context.user_data["last_failed_query"] = query
         return await context.bot.send_message(chat_id, tr(uid, "no_sure"), reply_markup=_request_this_kb())
-    return await deliver_movie(chat_id, best["source_id"], best["message_id"], context, uid)
+    return await deliver_movie(chat_id, best["source_id"], best["message_id"], context, uid, direct=True)
 
 
 async def photo_search(update, context):
@@ -6875,11 +7153,11 @@ async def search_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             _all0 = search_movies(title_req)
             if _all0 and (_all0[0]["source_id"], _all0[0]["message_id"]) == (_hit["source_id"], _hit["message_id"]):
                 _hs = _all0[0].get("score", 0)
-                _amb = any(r.get("score", 0) >= _hs - 0.04 and r.get("score", 0) >= 0.50 for r in _all0[1:])
+                _amb = any(not _same_work(r, _hit) and r.get("score", 0) >= _hs - 0.04 and r.get("score", 0) >= 0.50 for r in _all0[1:])
             if not _amb:
                 log_search(uid, title_req, 1)
                 await update.effective_message.reply_text(f"🎬 «{title_req}» موجود أصلًا في المكتبة — دزيته لك:")
-                return await deliver_movie(update.effective_chat.id, _hit["source_id"], _hit["message_id"], context, uid)
+                return await deliver_movie(update.effective_chat.id, _hit["source_id"], _hit["message_id"], context, uid, direct=True)
         # Stronger store search before anything is registered (his
         # order, 2026-11-27: «اريدها اقوى ك بحث — اذا موجود توصله،
         # إذا ماكو يندز طلب»): the full fuzzy / typo-tolerant / Arabic
@@ -6889,15 +7167,15 @@ async def search_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # true miss falls through to registration below.
         _res = search_movies(title_req)
         _qg = _movie_group_key(title_req)
-        _exact = next((r for r in _res if _qg and _movie_group_key(r.get("title", "")) == _qg), None)
+        _exact = next((r for r in _res if _qg and _group_keys_match(_movie_group_key(r.get("title", "")), _qg)), None)
         _best = _res[0] if _res else None
         _conf = bool(_best and (_best.get("score", 0) >= 0.78 or _best.get("typo")))
-        _rival = bool(_conf and any(r.get("score", 0) >= _best.get("score", 0) - 0.04 and r.get("score", 0) >= 0.50 for r in _res[1:]))
+        _rival = bool(_conf and any(not _same_work(r, _best) and r.get("score", 0) >= _best.get("score", 0) - 0.04 and r.get("score", 0) >= 0.50 for r in _res[1:]))
         if _exact or (_conf and not _rival):
             _pick = _exact or _best
             log_search(uid, title_req, 1)
             await update.effective_message.reply_text(f"🎬 «{title_req}» موجود أصلًا في المكتبة — دزيته لك:")
-            return await deliver_movie(update.effective_chat.id, _pick["source_id"], _pick["message_id"], context, uid)
+            return await deliver_movie(update.effective_chat.id, _pick["source_id"], _pick["message_id"], context, uid, direct=True)
         _cands, _seen_g = [], set()
         for r in _res:
             if r.get("score", 0) < 0.45:
@@ -6918,7 +7196,7 @@ async def search_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             _btns = []
             for _c in _cands:
                 _t, _cb = _trend_open(_c)
-                _btns.append([InlineKeyboardButton(f"🎬 {_t[:44]}", callback_data=_cb)])
+                _btns.append([InlineKeyboardButton(f"🎬 {_display_title(_t)[:44]}", callback_data=_cb)])
             _btns.append([InlineKeyboardButton("📩 لا — سجّل طلبي بهذا الاسم", callback_data="req_register_anyway")])
             _btns.append([InlineKeyboardButton("⬅️ القائمة", callback_data="user_menu")])
             return await update.effective_message.reply_text(
@@ -6945,7 +7223,7 @@ async def search_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _hit = _named_title_hit(_named) if len(_named) >= 2 else None
         if _hit:
             log_search(uid, _named, 1)
-            return await deliver_movie(update.effective_chat.id, _hit["source_id"], _hit["message_id"], context, uid)
+            return await deliver_movie(update.effective_chat.id, _hit["source_id"], _hit["message_id"], context, uid, direct=True)
         context.user_data["awaiting_wish"] = True
     if context.user_data.pop("awaiting_wish", False):
         wish = (update.effective_message.text or "").strip()
@@ -6954,7 +7232,7 @@ async def search_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _hit = _named_title_hit(wish)
         if _hit:
             log_search(uid, wish, 1)
-            return await deliver_movie(update.effective_chat.id, _hit["source_id"], _hit["message_id"], context, uid)
+            return await deliver_movie(update.effective_chat.id, _hit["source_id"], _hit["message_id"], context, uid, direct=True)
         if len(wish) < 2:
             return await update.effective_message.reply_text(tr(uid, "wish_short"), reply_markup=user_menu_kb())
         context.user_data["last_wish"] = wish
@@ -7038,13 +7316,13 @@ async def search_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # and opens at once instead of being doubted with suggestions.
     q_group = _movie_group_key(query)
     exact = next(
-        (r for r in results if q_group and _movie_group_key(r.get("title", "")) == q_group),
+        (r for r in results if q_group and _group_keys_match(_movie_group_key(r.get("title", "")), q_group)),
         None,
     )
     if exact:
         log_search(uid, query, 1)
         print(f"[SMART SEARCH] exact title query={query!r} matched={exact['title']!r}")
-        return await deliver_movie(update.effective_chat.id, exact["source_id"], exact["message_id"], context, uid)
+        return await deliver_movie(update.effective_chat.id, exact["source_id"], exact["message_id"], context, uid, direct=True)
     # A bare actor name (no exact title above): when the store's posts
     # name him in their cast and he has several works here, his works
     # list is the answer — the caption matches below would otherwise
@@ -7068,25 +7346,32 @@ async def search_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # above, so here a close rival means "ask, don't guess": show the
         # top distinct works as a pick list.
         _rivals = [r for r in results[1:]
-                   if r.get("score", 0) >= best.get("score", 0) - 0.04
+                   if not _same_work(r, best)
+                   and r.get("score", 0) >= best.get("score", 0) - 0.04
                    and r.get("score", 0) >= 0.50]
         if _rivals:
             log_search(uid, query, 1)
-            _pick = []
-            for _r in results[:6]:
+            _pick, _pick_seen = [], set()
+            for _r in results:
+                _wk = _result_work_key(_r)
+                if _wk in _pick_seen or any(_same_work(_r, _p) for _p in _pick):
+                    continue
+                _pick_seen.add(_wk)
                 _t = _r["title"]
                 if _r.get("is_episode"):
                     _ep = parse_episode(_r["title"], "")
                     if _ep:
                         _t = _ep["series"]
                 _pick.append({**_r, "title": _t})
+                if len(_pick) >= 6:
+                    break
             return await update.effective_message.reply_text(
                 tr(uid, "pick_exact"),
                 reply_markup=title_suggestion_keyboard(_pick),
             )
         log_search(uid, query, 1)
         print(f"[SMART SEARCH] query={query!r} matched={best['title']!r} score={best.get('score', 0):.3f} typo={bool(best.get('typo'))}")
-        return await deliver_movie(update.effective_chat.id, best["source_id"], best["message_id"], context, uid)
+        return await deliver_movie(update.effective_chat.id, best["source_id"], best["message_id"], context, uid, direct=True)
     suggestions = suggest_similar_titles(query)
     if not results:
         # A bare actor name that no title matched: when the store's
@@ -7311,9 +7596,12 @@ async def _build_work_link(context, source_id, message_id):
 async def _poster_prep_photo(update, context):
     """Poster-prep tool (his request, 2026-11-26): a supervisor who armed
     «🖼 تجهيز بوستر للنشر» sends a poster photo with the film's name as
-    its caption; the bot answers with a ready-to-publish block — the name
-    as tap-to-copy (code entity), the description as plain text under it,
-    fetched (store -> Wikipedia -> AI) when the work itself has none."""
+    its caption; the bot answers with THE POSTER ITSELF carrying the
+    ready-to-publish text as its caption — the name tap-to-copy (code
+    entity), the description plain under it, fetched (store ->
+    Wikipedia -> AI) when the work itself has none. (v101, his
+    correction 2026-12-12: «يعطي بس نص ما يعطي نص وبوستر» — text
+    alone was not enough; poster + text, one forwardable post.)"""
     uid = update.effective_user.id if update.effective_user else None
     if not uid or not is_admin(uid) or not context.user_data.get("poster_prep_wait"):
         return False
@@ -7335,11 +7623,24 @@ async def _poster_prep_photo(update, context):
         text = f"🎬 {name}\n\n{desc}"
     else:
         text = f"🎬 {name}\n\n(ما لكيت وصفًا جاهزًا لهذا العمل — أضف الوصف بنفسك قبل النشر.)"
-    nt, ents = _with_title_copy_entity(text, name)
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("🖼 جهّز بوستر ثاني", callback_data="poster_prep")],
         [InlineKeyboardButton("⬅️ لوحة الإدارة", callback_data="admin_home")]])
-    await context.bot.send_message(update.effective_chat.id, nt, entities=ents, reply_markup=kb)
+    # Telegram caps photo captions at 1024 chars: a longer description
+    # rides as a follow-up text under the poster so nothing is cut.
+    photo_id = getattr(photos[-1], "file_id", None)
+    if photo_id and _u16len(text) <= 1024:
+        nt, ents = _with_title_copy_entity(text, name)
+        await context.bot.send_photo(update.effective_chat.id, photo=photo_id,
+                                     caption=nt, caption_entities=ents, reply_markup=kb)
+    elif photo_id:
+        nt, ents = _with_title_copy_entity(f"🎬 {name}", name)
+        await context.bot.send_photo(update.effective_chat.id, photo=photo_id,
+                                     caption=nt, caption_entities=ents)
+        await context.bot.send_message(update.effective_chat.id, desc, reply_markup=kb)
+    else:
+        nt, ents = _with_title_copy_entity(text, name)
+        await context.bot.send_message(update.effective_chat.id, nt, entities=ents, reply_markup=kb)
     return True
 
 
@@ -7901,7 +8202,7 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data=="poster_prep":
         context.user_data["poster_prep_wait"] = 1
         return await q.edit_message_text(
-            "🖼 تجهيز بوستر للنشر\n\nدز صورة البوستر هنا، واكتب اسم الفلم بكابشن الصورة.\nيرجع لك البوت نصًا جاهزًا للنشر: الاسم ينسخ بدوسة وحدة، وتحته الوصف نصًا عاديًا — وإذا الفلم ما بيه وصف بالمخزن، يحاول البوت يجيب له وصف (ويكيبيديا / ذكاء).",
+            "🖼 تجهيز بوستر للنشر\n\nدز صورة البوستر هنا، واكتب اسم الفلم بكابشن الصورة.\nيرجع لك البوت البوستر نفسه وبيه النص الجاهز للنشر: الاسم ينسخ بدوسة وحدة، وتحته الوصف — وإذا الفلم ما بيه وصف بالمخزن، يحاول البوت يجيب له وصف (ويكيبيديا / ذكاء).",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ رجوع",callback_data="admin_home")]]))
     if data=="work_link":
         if not is_admin(uid):
@@ -8263,6 +8564,32 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         sources=len(get_sources(False)); active=len(get_sources(True))
         per_channel = "\n".join(f"• {r[1]}: {r[2]} منشور محفوظ" for r in source_post_counts())
         return await q.edit_message_text(f"إحصائيات الفهرسة\nالمصادر: {sources} (نشط: {active})\nإجمالي المنشورات المحفوظة: {total}\nمنشورات بوسائط: {media}\n\n📊 المحفوظ من كل قناة:\n{per_channel or 'لا توجد قنوات'}",reply_markup=main_admin_kb(is_owner(uid), uid))
+    if data=="sub_stats":
+        st = forced_sub_stats()
+        chans = required_channels()
+        lines = ["📥 إحصاء الاشتراك الإجباري", ""]
+        if chans:
+            lines.append("القنوات الإجبارية:")
+            for ch in chans:
+                line = f"• {ch['title']}"
+                try:
+                    _cnt = await context.bot.get_chat_member_count(chat_id=ch["channel_id"])
+                    line += f" — مشتركوها الآن: {_cnt}"
+                except Exception:
+                    pass
+                lines.append(line)
+            lines.append("")
+        else:
+            lines += ["ما عندك قناة اشتراك إجباري مفعّلة حاليًا.", ""]
+        lines += [
+            f"👥 دخلوا عبر الاشتراك الإجباري (المجموع): {st['total']}",
+            f"📅 اليوم: {st['today']}",
+            f"🗓 آخر ٧ أيام: {st['week']}",
+            f"🗓 آخر ٣٠ يومًا: {st['month']}",
+            "",
+            "ملاحظة: العدّ من أول تحقق ناجح لكل مستخدم، ويبدأ من يوم تفعيل العدّ بالبوت — اللي دخلوا قبلها ما ينحسبون. VIP والمشرفون يتجاوزون الاشتراك الإجباري فما ينحسبون.",
+        ]
+        return await q.edit_message_text("\n".join(lines), reply_markup=main_admin_kb(is_owner(uid), uid))
     if data=="supervisors":
         if not is_owner(uid): return await q.message.reply_text("إدارة المشرفين للمالك فقط.")
         return await q.edit_message_text("إدارة المشرفين:",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("➕ إضافة مشرف",callback_data="sup_add")],[InlineKeyboardButton("➖ حذف مشرف",callback_data="sup_remove")],[InlineKeyboardButton("📋 عرض المشرفين",callback_data="sup_list")],[InlineKeyboardButton("⬅️ رجوع",callback_data="admin_home")]]))
