@@ -3913,7 +3913,7 @@ def suggest_similar_titles(text, limit=5, _force_full=False):
     a description cannot produce an unrelated spelling suggestion. Episode
     titles are grouped under their series name.
     """
-    q = normalize(text)
+    q = _clean_search_query(normalize(text))
     q_tokens = _word_tokens(q)
     if not q or len(q) < 2:
         return []
@@ -3938,8 +3938,8 @@ def suggest_similar_titles(text, limit=5, _force_full=False):
             continue
 
         # Ignore common release noise when it appears in a title.
+        candidate = _GROUP_STRIP.sub(" ", _digits_to_latin(candidate))
         candidate = re.sub(r"\b(?:19|20)\d{2}\b", " ", candidate)
-        candidate = re.sub(r"\b(?:1080p|720p|2160p|4k|web[- .]?dl|bluray|hdtv|x264|x265)\b", " ", candidate)
         candidate = re.sub(r"\s+", " ", candidate).strip()
         if not candidate:
             continue
@@ -3988,6 +3988,11 @@ def suggest_similar_titles(text, limit=5, _force_full=False):
         else:
             _gk = _movie_group_key(display_title)
             key = ("movie", _gk) if _gk else ("title", normalize(display_title))
+            if key[0] == "movie" and key not in seen:
+                for _k2 in seen:
+                    if _k2[0] == "movie" and _group_keys_match(_k2[1], key[1]):
+                        key = _k2
+                        break
         if key in seen:
             _idx = seen[key]
             if ranked[_idx][1]["media_type"] == "photo" and row["media_type"] in ("video", "document"):
@@ -4021,10 +4026,10 @@ def suggest_similar_titles(text, limit=5, _force_full=False):
 
 def _title_match_key(value):
     """Normalize a title for exact-vs-typo selection without losing year-only titles."""
-    value = normalize(value)
+    value = _digits_to_latin(normalize(value))
     if not value:
         return ""
-    cleaned = re.sub(r"\b(?:1080p|720p|2160p|4k|web[- .]?dl|bluray|hdtv|x264|x265)\b", " ", value)
+    cleaned = _fold_number_words(_GROUP_STRIP.sub(" ", value))
     # Remove a release year only when other title text remains (so a title like 1917 stays intact).
     without_year = re.sub(r"\b(?:19|20|21)\d{2}\b", " ", cleaned)
     if re.search(r"[a-z\u0600-\u06ff]", without_year):
@@ -4039,7 +4044,7 @@ def _display_title(title):
     shows the work's real name instead of the storage post's raw line
     (owner's report 2026-12-11: «الاسم ما يكتبه صح»). The year stays —
     it tells remakes apart."""
-    t = str(title or "").strip()
+    t = _digits_to_latin(str(title or "").strip())
     t = re.sub(r"\[[^\]]*\]", " ", t)
     t = re.sub(r"[._]+", " ", t)
     t = re.sub(_GROUP_STRIP.pattern, " ", t, flags=re.IGNORECASE)
@@ -4232,8 +4237,14 @@ def _arabic_title_match(latin_q, title):
     return True
 
 
+def _clean_search_query(q):
+    cleaned = _GROUP_STRIP.sub(" ", _digits_to_latin(q or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned if len(cleaned) >= 2 else q
+
+
 def search_movies(text, limit=8):
-    q = normalize(text)
+    q = _clean_search_query(normalize(text))
     if not q or len(q) < 2:
         return []
     # An Arabic-script query is also heard in Latin (see _latinize_ar).
@@ -4251,6 +4262,7 @@ def search_movies(text, limit=8):
          AND NOT (m.linked_message_id IS NOT NULL AND m.linked_message_id < m.message_id)
        ORDER BY m.message_id DESC""").fetchall()
     scored = []
+    _q_gk = _movie_group_key(q)
     q_tokens = _word_tokens(q)
     q_set = set(q_tokens)
     for row in rows:
@@ -4278,6 +4290,13 @@ def search_movies(text, limit=8):
             score = score_result(q, row)
             if ar_match:
                 score = max(score, 0.85)
+            # Same work by group identity («The Batman» query, film
+            # stored as «Batman 2022 1080p»; «Rocky II» vs «Rocky 2»)
+            # is an exact match however the raw strings score — without
+            # this the film fell under the threshold and only its
+            # poster remained (2026-12-21 probe).
+            if score < 0.97 and _q_gk and _group_keys_match(_movie_group_key(row["title"]), _q_gk):
+                score = 0.97
             threshold = 0.42 if len(q_tokens) >= 4 else (0.52 if len(q_tokens) >= 2 else 0.64)
             if score >= threshold:
                 scored.append((score, row, caption_overlap, title_overlap, title_typo_match))
@@ -4288,23 +4307,31 @@ def search_movies(text, limit=8):
         # Deduplicate media groups, exact repeated titles across sources, and
         # episode posts belonging to the same series. Episode picker exposes them.
         ep = parse_episode(row["title"], row["caption"])
-        if row["grouped_id"]:
-            key = ("group", row["grouped_id"])
-        elif ep:
-            key = ("series", normalize(ep["series"]))
+        if ep:
+            keys = [("series", normalize(ep["series"]))]
         else:
             # One result per movie: poster and film posts of the same
             # work group together even when their stored titles differ
             # by year/quality tags — raw-title keys let both through
             # as two same-name choices, one of them poster-only
-            # (owner's report 2026-12-11).
+            # (owner's report 2026-12-11). An album post carries BOTH
+            # its album key and its movie key, so a grouped poster
+            # still merges with the film instead of standing alone.
             _gk = _movie_group_key(row["title"])
-            key = ("movie", _gk) if _gk else ("title", normalize(row["title"]))
-            if key[0] == "movie" and key not in seen:
-                for _k2 in seen:
-                    if _k2[0] == "movie" and _group_keys_match(_k2[1], key[1]):
-                        key = _k2
+            keys = [("movie", _gk) if _gk else ("title", normalize(row["title"]))]
+            if row["grouped_id"]:
+                keys.append(("group", row["grouped_id"]))
+        idx = next((seen[k] for k in keys if k in seen), None)
+        if idx is None:
+            for k in keys:
+                if k[0] != "movie":
+                    continue
+                for _k2, _i2 in seen.items():
+                    if _k2[0] == "movie" and _group_keys_match(_k2[1], k[1]):
+                        idx = _i2
                         break
+                if idx is not None:
+                    break
         # The face of a merged result: the film post, never the poster
         # alone; among film copies the cleanest title (fewest leftover
         # release tokens — «Dune Part Two» over «Dune.Part.Two.FGT»),
@@ -4313,19 +4340,24 @@ def search_movies(text, limit=8):
         _rank = (1 if row["media_type"] == "photo" else 0,
                  len(_movie_group_key(row["title"]).split()),
                  _QUALITY_ORDER.index(_q) if _q in _QUALITY_ORDER else 99)
-        if key in seen:
-            idx = seen[key]
+        if idx is not None:
+            for k in keys:
+                seen.setdefault(k, idx)
             if _rank < out[idx].get("_rank", (9, 99, 99)):
                 out[idx].update({"source_id": row["source_id"], "message_id": row["message_id"],
                                  "title": row["title"], "is_episode": bool(ep), "typo": typo_flag,
                                  "_rank": _rank})
             continue
-        seen[key] = len(out)
+        if len(out) >= limit:
+            # Full: no NEW works, but keep scanning — a later copy of
+            # an already-listed work must still merge into it and take
+            # over as its face (the film behind its poster).
+            continue
+        for k in keys:
+            seen[k] = len(out)
         # Do not expose source/channel names to users.
         out.append({"source_id": row["source_id"], "message_id": row["message_id"], "title": row["title"], "score": score,
                     "is_episode": bool(ep), "typo": typo_flag, "_rank": _rank})
-        if len(out) >= limit:
-            break
     for item in out:
         item.pop("_rank", None)
     return out
@@ -5410,23 +5442,25 @@ async def send_smart_series_info(chat_id, title, context, caption=""):
 
 _QUALITY_ORDER = ["4K", "1440p", "1080p", "720p", "576p", "480p", "360p", "240p", "BluRay", "WEB", "HD", "CAM", "SD"]
 _QUALITY_PATTERNS = [
-    (r"2160p|\b2160\b|\b4k\b|uhd|ultra[- ]?hd", "4K"),
-    (r"1440p|\b1440\b|qhd", "1440p"),
-    (r"1080p|\b1080\b|full[- ]?hd|\bfhd\b", "1080p"),
-    (r"720p|\b720\b", "720p"),
-    (r"576p|\b576\b", "576p"),
-    (r"480p|\b480\b", "480p"),
-    (r"360p|\b360\b", "360p"),
-    (r"240p|\b240\b", "240p"),
-    (r"bluray|blu[- ]?ray|bdrip|brrip", "BluRay"),
+    (r"(?<!\d)2160p?(?!\d)|\b4k\b|uhd|ultra[- ]?hd", "4K"),
+    (r"(?<!\d)1440p?(?!\d)|qhd", "1440p"),
+    (r"(?<!\d)1080p?(?!\d)|full[- ]?hd|\bfhd\b", "1080p"),
+    (r"(?<!\d)720p?(?!\d)", "720p"),
+    (r"(?<!\d)576p?(?!\d)", "576p"),
+    (r"(?<!\d)480p?(?!\d)", "480p"),
+    (r"(?<!\d)360p?(?!\d)", "360p"),
+    (r"(?<!\d)240p?(?!\d)", "240p"),
+    (r"bluray|blu[- ]?ray|bdrip|brrip|بلوراي", "BluRay"),
     (r"web[- .]?dl|webrip", "WEB"),
     (r"hdrip|hdtv|\bhd\b", "HD"),
-    (r"\bcam\b|hdcam", "CAM"),
+    (r"\bcam\b|hdcam|hdts", "CAM"),
 ]
 
 
 def _scan_quality(blob):
-    blob = (blob or "").lower()
+    # Arabic-Indic digits («١٠٨٠») and glued forms («HD1080»,
+    # «1920x1080») are real written quality too (2026-12-21).
+    blob = _digits_to_latin((blob or "").lower())
     for pat, label in _QUALITY_PATTERNS:
         if re.search(pat, blob):
             return label
@@ -5447,7 +5481,7 @@ def detect_quality(*texts):
     for extra in texts[1:]:
         for line in str(extra or "").splitlines():
             low = line.lower()
-            if "جودة" in line or "دقة" in line or "quality" in low:
+            if any(w in line for w in ("جودة", "جوده", "دقة", "دقه")) or "quality" in low:
                 hit = _scan_quality(line)
                 if hit:
                     return hit
@@ -5459,14 +5493,45 @@ def detect_quality(*texts):
 
 
 _GROUP_STRIP = re.compile(
-    r"\b(?:2160p|1440p|1080p|720p|576p|480p|360p|240p|2160|1440|1080|720|576|480|360|240"
+    r"\b(?:\d{3,4}\s*[x×]\s*\d{3,4}"
+    r"|(?:3840|2560|1920|1680|1600|1440|1366|1280|1024|960|854|640)\s+(?:2160|1440|1080|900|768|720|576|540|480|420|360)"
+    r"|full\s*hd|ultra\s*hd|dolby\s*vision|directors?\s*cut"
+    r"|(?:2160|1440|1080|720|576|480|360|240)p(?:24|25|30|48|50|60|120)"
+    r"|\d+(?:\.\d+)?\s*(?:gb|mb|tb)|\d+\s+\d+(?:gb|mb)|\d+\s*(?:min|mins|minutes)"
+    r"|(?:fhd|uhd|hd|sd)(?:2160|1440|1080|720|576|480|360|240)p?"
+    r"|(?:2160|1440|1080|720|576|480|360|240)p?(?:fhd|uhd|hd)"
+    r"|2160p|1440p|1080p|720p|576p|480p|360p|240p|2160|1440|1080|720|576|480|360|240"
     r"|4k|uhd|fhd|hd|sd|bluray|blu[- ]?ray|bdrip|brrip|web[- .]?dl|webrip|web|hdrip|dvdrip|hdtv"
-    r"|amzn|hulu|dsnp|imax|edition|uncut|3d"
+    r"|hdcam|hdts|cam|ts|dvdscr|remux|quality|resolution|ultra|qhd"
+    r"|eng|sub|subs|dub|av1|vp9|theatrical|complete|imdb|tmdb"
+    r"|yify|yts|rarbg|eztv|fgt|psa|mx|mp4|mkv|avi|mov|wmv|flv|webm|m4v"
+    r"|amzn|amazon|hulu|dsnp|netflix|hbo|imax|edition|uncut|3d"
     r"|x264|x265|h264|h265|hevc|xvid|divx|aac|ac3|dts|mp3|10bit|8bit|hdr10\+?|hdr"
     r"|dolby|atmos|truehd|extended|unrated|remastered|proper|repack|internal|limited"
     r"|arabic|english|hindi|french|turkish|korean|spanish|italian|german|russian|dual|multi|dubbed|subbed"
-    r"|مترجم|مترجمة|مدبلج|مدبلجة|فيلم|افلام|أفلام|حصري|حصريا|نسخة|جودة|عالية|منخفضة"
-    r"|كامل|كاملة|مشاهدة|تحميل|اونلاين|أونلاين|بلوراي|المخرج|عربي|عربى|انجليزي|انكليزي|هندي|تركي|فرنسي|كوري)\b")
+    r"|الجودة|الجوده|جودة|جوده|بجودة|بجوده|الدقة|الدقه|دقة|دقه|بدقة|بدقه"
+    r"|عالية|عاليه|العالية|العاليه|منخفضة|منخفضه|الترجمة|الترجمه|ترجمة|ترجمه"
+    r"|مترجم|مترجمة|مترجمه|مدبلج|مدبلجة|مدبلجه|مدمجة|مدمجه|صوتية|صوتيه"
+    r"|فيلم|الفيلم|الفلم|افلام|أفلام|حصري|حصريا|حصريًا|نسخة|نسخه"
+    r"|ممتازة|ممتازه|فائقة|فائقه|فايقة|فايقه|واضحة|واضحه|نقية|نقيه|البلوراي|المترجم|المدبلج|الحصري"
+    r"|للعربية|للعربيه|بالعربية|بالعربيه|عربية|عربيه|دبلجة|دبلجه|بدون|حذف"
+    r"|مباشرة|مباشره|مباشر|رابط|دقيقة|دقيقه|دقائق"
+    r"|كامل|كاملة|كامله|مشاهدة|مشاهده|تحميل|اونلاين|أونلاين|بلوراي|المخرج|عربي|عربى|انجليزي|انكليزي|هندي|تركي|فرنسي|كوري)\b")
+
+
+_NUMBER_WORDS = {
+    "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+    "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+    "ii": "2", "iii": "3", "iv": "4", "vi": "6", "vii": "7",
+    "viii": "8", "ix": "9", "xi": "11", "xii": "12",
+    "الاول": "1", "الأول": "1", "الثاني": "2", "الثالث": "3",
+    "الرابع": "4", "الخامس": "5", "السادس": "6", "السابع": "7",
+    "الثامن": "8", "التاسع": "9", "العاشر": "10",
+}
+
+
+def _fold_number_words(value):
+    return " ".join(_NUMBER_WORDS.get(t, t) for t in str(value or "").split())
 
 
 def _movie_group_key(title):
@@ -5475,9 +5540,13 @@ def _movie_group_key(title):
     Arabic release words) and the year dropped when a real title
     remains. Sequel/part markers and bare sequel numbers are KEPT, so
     different parts never merge."""
-    value = normalize(title or "")
+    # A bracketed release-group tag («[YTS.MX]») is not part of the name.
+    _raw = re.sub(r"\[[^\]]*\.[^\]]*\]", " ", str(title or ""))
+    value = _digits_to_latin(normalize(_raw))
     value = re.sub(r"[._\-]+", " ", value)
+    value = re.sub(r"\bimdb\s+\d+(?:\s+\d+)?\b", " ", value)
     value = _GROUP_STRIP.sub(" ", value)
+    value = _fold_number_words(value)
     without_year = re.sub(r"\b(?:19|20|21)\d{2}\b", " ", value)
     if re.search(r"[a-z\u0600-\u06ff]", without_year):
         value = without_year
@@ -5508,6 +5577,9 @@ def _group_keys_match(k1, k2):
         _extra = _long[:len(_long) - len(_short)]
         if _long[len(_extra):] == _short and all(t.isdigit() for t in _extra):
             return True
+    _diff_all = set(k1.split()).symmetric_difference(k2.split())
+    if _diff_all and _diff_all <= {"the", "a", "an"}:
+        return True
     if len(k1.split()) < 2 or len(k2.split()) < 2:
         # A one-token title («Heat») forgives nothing: any extra word
         # is a different movie («City Heat»), not a release suffix.
@@ -5720,6 +5792,28 @@ def _record_movie_quality(user_id, source_id, message_id, title, caption):
         pass
 
 
+def _rows_title_all_tokens(key, limit=2000):
+    """Rows whose stored title contains EVERY token of a group key —
+    the precise fallback when the capped OR candidate pool missed the
+    film copy behind a poster (big store, common title word)."""
+    tokens = [t for t in _word_tokens(key) if t]
+    if not tokens:
+        return []
+    cond = " AND ".join("m.normalized_title LIKE ? ESCAPE '\\'" for _ in tokens)
+    params = []
+    for t in tokens:
+        esc = t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        params.append(f"%{esc}%")
+    try:
+        return db.execute(
+            f"""SELECT m.*,s.bot_chat_id FROM messages m JOIN sources s ON s.source_id=m.source_id
+                WHERE s.active=1 AND {cond} ORDER BY m.message_id DESC LIMIT ?""",
+            (*params, limit)).fetchall()
+    except Exception as exc:
+        print(f"[TITLE AND SEARCH] {exc!r}")
+        return []
+
+
 def quality_copies(source_id, message_id):
     """All indexed copies of the same movie (same group key), one per
     quality, best quality first. Empty when this post is an episode."""
@@ -5733,16 +5827,24 @@ def quality_copies(source_id, message_id):
         rows = list(rows) + [row]
     by_q = {}
     _est = {}
-    for r in rows:
+    _seen_rows = set()
+    def _collect(_rows):
+        for r in _rows:
+            _rk = (r["source_id"], r["message_id"])
+            if _rk in _seen_rows:
+                continue
+            _seen_rows.add(_rk)
+            _collect_one(r)
+    def _collect_one(r):
         if not _group_keys_match(_movie_group_key(r["title"]), key):
-            continue
+            return
         if parse_episode(r["title"], r["caption"] or ""):
-            continue
+            return
         if r["media_type"] == "photo":
             # A poster photo post is not a copy of the film — listing it
             # as one («بدون دقة مذكورة») sent the poster alone. Posters
             # ride along with the film at delivery time instead.
-            continue
+            return
         q = _copy_quality(r)
         if q:
             if q not in by_q:
@@ -5756,6 +5858,9 @@ def quality_copies(source_id, message_id):
             _ek = _estimate_key(r)
             if _ek not in _est or _row_file_size(r) > _row_file_size(_est[_ek]):
                 _est[_ek] = r
+    _collect(rows)
+    if not by_q and not _est:
+        _collect(_rows_title_all_tokens(key))
     _EST_ORDER = {"EST:دقة زينة": 0, "EST:دقة متوسطة": 1, "EST:بدون دقة مذكورة": 2}
     unknown = sorted(_est.items(), key=lambda kv: _EST_ORDER.get(kv[0], 3))
     return sorted(by_q.items(), key=lambda kv: _QUALITY_ORDER.index(kv[0]) if kv[0] in _QUALITY_ORDER else 99) + unknown
@@ -5921,7 +6026,8 @@ def _poster_ref_for(source_id, message_id):
         return None
     rowids = _candidate_rowids(_word_tokens(key), title_only=True)
     best = None
-    for r in (_rows_by_rowids(rowids) if rowids else []):
+    _pool_rows = _rows_by_rowids(rowids) if rowids else []
+    for r in list(_pool_rows) + _rows_title_all_tokens(key):
         if r["source_id"] != source_id or r["media_type"] != "photo":
             continue
         if not _group_keys_match(_movie_group_key(r["title"]), key):
@@ -6613,7 +6719,8 @@ def _series_sibling_anchor(source_id, row):
         return None
     rowids = _candidate_rowids(_word_tokens(key), title_only=True)
     best = None
-    for r in (_rows_by_rowids(rowids) if rowids else []):
+    _pool_rows = _rows_by_rowids(rowids) if rowids else []
+    for r in list(_pool_rows) + _rows_title_all_tokens(key):
         if r["source_id"] != source_id:
             continue
         if not _group_keys_match(_movie_group_key(r["title"]), key):
