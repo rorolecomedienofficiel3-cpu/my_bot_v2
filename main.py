@@ -779,6 +779,23 @@ def init_database():
           UNIQUE(source_id, message_id, reporter_id))""")
     except Exception:
         pass
+    # Banned users (owner panel, v105): one row per ban, keyed by the
+    # numeric id when known, else by @username so a spammer can be
+    # banned by username even before the bot knows his id.
+    try:
+        con.execute("""CREATE TABLE IF NOT EXISTS banned_users(
+          ban_key TEXT PRIMARY KEY,
+          user_id INTEGER,
+          username TEXT NOT NULL DEFAULT '',
+          banned_at TEXT NOT NULL DEFAULT '')""")
+    except Exception:
+        pass
+    try:
+        _ucols = {row[1] for row in con.execute("PRAGMA table_info(users)").fetchall()}
+        if "username" not in _ucols:
+            con.execute("ALTER TABLE users ADD COLUMN username TEXT NOT NULL DEFAULT ''")
+    except Exception:
+        pass
     # First successful pass through the forced-subscription gate, one
     # row per user — the owner's daily report counts today's joins.
     try:
@@ -957,10 +974,59 @@ def get_sources(active_only=True):
 
 def source_by_id(sid): return db.execute("SELECT * FROM sources WHERE source_id=?", (sid,)).fetchone()
 
-def register_user(user_id):
+def register_user(user_id, username=None):
     if user_id:
         db.execute("INSERT OR IGNORE INTO users(user_id,first_seen) VALUES(?,?)", (user_id, datetime.now(timezone.utc).isoformat()))
+        if username:
+            try:
+                db.execute("UPDATE users SET username=? WHERE user_id=?", (str(username).lstrip("@").lower(), user_id))
+            except Exception:
+                pass
         db.commit()
+
+def _norm_username(value):
+    return str(value or "").strip().lstrip("@").lower()
+
+def is_banned(user_id, username=None):
+    # The owner and supervisors can never be banned.
+    if not user_id or is_admin(user_id):
+        return False
+    try:
+        if db.execute("SELECT 1 FROM banned_users WHERE user_id=?", (user_id,)).fetchone():
+            return True
+        uname = _norm_username(username)
+        if not uname:
+            row = db.execute("SELECT username FROM users WHERE user_id=?", (user_id,)).fetchone()
+            uname = _norm_username(row[0]) if row else ""
+        if uname and db.execute("SELECT 1 FROM banned_users WHERE username=?", (uname,)).fetchone():
+            return True
+    except Exception:
+        pass
+    return False
+
+def ban_user(user_id=None, username=""):
+    uname = _norm_username(username)
+    key = str(user_id) if user_id else ("@" + uname)
+    db.execute("INSERT OR REPLACE INTO banned_users(ban_key,user_id,username,banned_at) VALUES(?,?,?,?)",
+               (key, user_id, uname, datetime.now(timezone.utc).isoformat()))
+    db.commit()
+
+def unban_user(user_id=None, username=""):
+    uname = _norm_username(username)
+    cur = db.execute("DELETE FROM banned_users WHERE (? IS NOT NULL AND user_id=?) OR (? != '' AND username=?)",
+                     (user_id, user_id, uname, uname))
+    db.commit()
+    return cur.rowcount
+
+def _reports_today_count(user_id):
+    # Broken-work reports are capped at 2 per user per Baghdad day
+    # (UTC+3, no DST) so report-button spam cannot flood the owner.
+    now_b = datetime.now(timezone.utc) + timedelta(hours=3)
+    start_b = now_b.replace(hour=0, minute=0, second=0, microsecond=0)
+    start_utc = (start_b - timedelta(hours=3)).isoformat()
+    row = db.execute("SELECT COUNT(*) FROM broken_reports WHERE reporter_id=? AND created_at>=?",
+                     (user_id, start_utc)).fetchone()
+    return int(row[0]) if row else 0
 
 def record_watch(user_id, source_id, message_id):
     if not user_id: return
@@ -2726,10 +2792,13 @@ def _candidate_rowids(tokens, title_only=False, limit=3000):
             rowids.append(rid)
     try:
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages_fts'").fetchone():
-            if title_only:
-                match = " OR ".join(f'normalized_title: "{t}"' for t in tokens[:8])
-            else:
-                match = " OR ".join(f'"{t}"' for t in tokens[:10])
+            _cap = 8 if title_only else 10
+            _prefix = "normalized_title: " if title_only else ""
+            if len(tokens) >= 2:
+                _and = " AND ".join(f'{_prefix}"{t}"' for t in tokens[:_cap])
+                for r in db.execute("SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? ORDER BY rowid DESC LIMIT 500", (_and,)).fetchall():
+                    _add(r[0])
+            match = " OR ".join(f'{_prefix}"{t}"' for t in tokens[:_cap])
             for r in db.execute("SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? ORDER BY rowid DESC LIMIT ?", (match, limit)).fetchall():
                 _add(r[0])
     except Exception as exc:
@@ -3918,9 +3987,19 @@ def suggest_similar_titles(text, limit=5, _force_full=False):
     if not q or len(q) < 2:
         return []
 
-    _suggest_pool = None if _force_full else _candidate_rowids(q_tokens, title_only=True)
+    # Arabic-script query: heard in Latin like search does — the
+    # Arabic-token pool cannot contain the Latin title, so full scan
+    # and skeleton-match (suggestions used to come back empty for
+    # «انترستيلر» while search found Interstellar).
+    _latin_q = _latinize_ar(q)
+    _suggest_pool = None if (_force_full or _latin_q) else _candidate_rowids(q_tokens, title_only=True)
     if _suggest_pool:
         rows = _rows_by_rowids(_suggest_pool)
+        _gk0 = _movie_group_key(q)
+        if len(_word_tokens(_gk0)) >= 2:
+            _have = {(r["source_id"], r["message_id"]) for r in rows}
+            rows = list(rows) + [r for r in _rows_title_all_tokens(_gk0)
+                                 if (r["source_id"], r["message_id"]) not in _have]
     else:
         rows = db.execute("""SELECT m.*,s.bot_chat_id FROM messages m
         JOIN sources s ON s.source_id=m.source_id
@@ -3969,6 +4048,8 @@ def suggest_similar_titles(text, limit=5, _force_full=False):
         _bound = 2 * min(len(q), len(candidate)) / max(1, len(q) + len(candidate))
         seq = SequenceMatcher(None, q, candidate).ratio() if _bound > _other else 0.0
         score = max(seq, _other)
+        if _latin_q and _arabic_title_match(_latin_q, candidate):
+            score = max(score, 0.85)
 
         # Short queries need a reasonable direct similarity; longer queries can
         # rely on matching most of their words even if their order differs.
@@ -4256,6 +4337,11 @@ def search_movies(text, limit=8):
     _pool = _candidate_rowids(_word_tokens(q))
     if _pool and not latin_q:
         rows = _rows_by_rowids(_pool, linked_filter=True)
+        _gk0 = _movie_group_key(q)
+        if len(_word_tokens(_gk0)) >= 2:
+            _have = {(r["source_id"], r["message_id"]) for r in rows}
+            rows = list(rows) + [r for r in _rows_title_all_tokens(_gk0)
+                                 if (r["source_id"], r["message_id"]) not in _have]
     else:
         rows = db.execute("""SELECT m.*,s.bot_chat_id FROM messages m JOIN sources s ON s.source_id=m.source_id
        WHERE s.active=1
@@ -6622,7 +6708,8 @@ def main_admin_kb(owner=False, uid=None):
           [InlineKeyboardButton("🔎 بحث كمالك",callback_data="owner_search")],
           [InlineKeyboardButton("🧪 اختبار البوت",callback_data="self_test")],
           [InlineKeyboardButton("💾 نسخة احتياطية الآن",callback_data="backup_now")],
-          [InlineKeyboardButton("👥 إدارة المشرفين",callback_data="supervisors")]
+          [InlineKeyboardButton("👥 إدارة المشرفين",callback_data="supervisors")],
+          [InlineKeyboardButton("🚫 حظر مستخدمين",callback_data="ban_users")]
         ])
     if _ok("sources"):
         rows.append([InlineKeyboardButton("🔄 إعادة فهرسة جميع المصادر",callback_data="reindex_all")])
@@ -6757,7 +6844,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     is_new_user = db.execute("SELECT 1 FROM users WHERE user_id=?", (uid,)).fetchone() is None
-    register_user(uid)
+    register_user(uid, getattr(update.effective_user, "username", None))
+    if is_banned(uid, getattr(update.effective_user, "username", None)):
+        return await update.effective_message.reply_text("🚫 أنت محظور من استخدام هذا البوت.")
     if is_new_user and getattr(context, "args", None):
         arg0 = str(context.args[0]) if context.args else ""
         if arg0.startswith("ref_"):
@@ -6998,7 +7087,9 @@ async def announce_poster_photo_handler(update, context):
 
 async def search_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid=update.effective_user.id
-    register_user(uid)
+    register_user(uid, getattr(update.effective_user, "username", None))
+    if is_banned(uid, getattr(update.effective_user, "username", None)):
+        return await update.effective_message.reply_text("🚫 أنت محظور من استخدام هذا البوت.")
     if is_owner(uid):
         ce = [e for e in (update.effective_message.entities or [])
               if getattr(e, "type", "") == "custom_emoji" and getattr(e, "custom_emoji_id", None)]
@@ -7173,6 +7264,39 @@ async def search_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception as e:
                 await msg.edit_text(f"تعذر فحص هذه القناة: {e}", reply_markup=sources_kb())
             return
+        if action in ("ban_user", "unban_user"):
+            if not is_owner(uid): return await update.effective_message.reply_text("هذه العملية للمالك فقط.")
+            raw = value.strip()
+            target_id = None
+            target_name = ""
+            if raw.lstrip("-").isdigit():
+                target_id = int(raw)
+                row_u = db.execute("SELECT username FROM users WHERE user_id=?", (target_id,)).fetchone()
+                target_name = _norm_username(row_u[0]) if row_u else ""
+            else:
+                target_name = _norm_username(raw.split()[0] if raw.split() else "")
+                if not target_name:
+                    return await update.effective_message.reply_text("أرسل اليوزر مثل @username أو الآيدي الرقمي.", reply_markup=main_admin_kb(True))
+                row_u = db.execute("SELECT user_id FROM users WHERE username=?", (target_name,)).fetchone()
+                if row_u:
+                    target_id = int(row_u[0])
+                else:
+                    try:
+                        chat_u = await context.bot.get_chat("@" + target_name)
+                        target_id = int(chat_u.id)
+                    except Exception:
+                        target_id = None
+            if target_id and target_id == OWNER_ID:
+                return await update.effective_message.reply_text("ما تگدر تحظر نفسك يا مالك 😄", reply_markup=main_admin_kb(True))
+            label = ("@" + target_name) if target_name else str(target_id)
+            if action == "ban_user":
+                ban_user(target_id, target_name)
+                note = "" if target_id else "\n(انحظر باليوزر، ومن يدخل البوت ينحظر فورًا)"
+                return await update.effective_message.reply_text(f"🚫 تم حظر {label}{note}", reply_markup=main_admin_kb(True))
+            removed = unban_user(target_id, target_name)
+            return await update.effective_message.reply_text(
+                f"✅ تم رفع الحظر عن {label}" if removed else f"⚠️ {label} مو موجود بقائمة المحظورين.",
+                reply_markup=main_admin_kb(True))
         if action=="add_supervisor":
             if not is_owner(uid): return await update.effective_message.reply_text("هذه العملية للمالك فقط.")
             try:
@@ -7809,7 +7933,9 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = q.data or ""
     uid = q.from_user.id
     # Keep everyone who interacts with the bot in the broadcast recipient list.
-    register_user(uid)
+    register_user(uid, getattr(q.from_user, "username", None))
+    if is_banned(uid, getattr(q.from_user, "username", None)):
+        return await q.answer("🚫 أنت محظور من استخدام هذا البوت.", show_alert=True)
     _CUR_LANG.set(L(uid))
 
     # The verification branch needs its own callback answer so it can display
@@ -7956,6 +8082,30 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             btns.append([InlineKeyboardButton(f"🎬 {_t[:44]}", callback_data=_cb)])
         btns.append([InlineKeyboardButton("⬅️ القائمة", callback_data="user_menu")])
         return await q.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(btns))
+    if data in ("ban_users", "ban_user_prompt", "unban_user_prompt", "ban_list"):
+        if not is_owner(uid):
+            return await q.answer("للمالك فقط.", show_alert=True)
+        if data == "ban_list":
+            rows_b = db.execute("SELECT user_id, username, banned_at FROM banned_users ORDER BY banned_at DESC LIMIT 50").fetchall()
+            if not rows_b:
+                text_b = "🚫 قائمة المحظورين فارغة."
+            else:
+                lines_b = ["🚫 المحظورون:"]
+                for r_b in rows_b:
+                    who_b = ("@" + r_b[1]) if r_b[1] else "بدون يوزر"
+                    lines_b.append(f"• {who_b} — {r_b[0] or '؟'}")
+                text_b = "\n".join(lines_b)
+            return await q.message.reply_text(text_b, reply_markup=main_admin_kb(True))
+        if data == "ban_users":
+            kb_b = InlineKeyboardMarkup([
+                [InlineKeyboardButton("🚫 حظر بيوزر", callback_data="ban_user_prompt")],
+                [InlineKeyboardButton("✅ رفع حظر بيوزر", callback_data="unban_user_prompt")],
+                [InlineKeyboardButton("📋 قائمة المحظورين", callback_data="ban_list")],
+                [InlineKeyboardButton("⬅️ رجوع", callback_data="admin_home")]])
+            return await q.message.reply_text("🚫 حظر مستخدمين — اختر:", reply_markup=kb_b)
+        context.user_data["admin_action"] = "ban_user" if data == "ban_user_prompt" else "unban_user"
+        verb_b = "حظره" if data == "ban_user_prompt" else "رفع الحظر عنه"
+        return await q.message.reply_text(f"أرسل يوزر المستخدم اللي تريد {verb_b} مثل @username (أو الآيدي الرقمي):")
     if data.startswith("report_broken:"):
         # A viewer flags a delivered work as broken. The report is
         # stored once per (work, user); the owner and every supervisor
@@ -7969,6 +8119,8 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         r_row = db.execute("SELECT title FROM messages WHERE source_id=? AND message_id=?", (r_sid, r_mid)).fetchone()
         if not r_row:
             return await q.answer(tr(uid, "gone"), show_alert=True)
+        if not is_admin(uid) and _reports_today_count(uid) >= 2:
+            return await q.answer("وصلت حد البلاغات اليومي: بلاغين بس باليوم. جرّب باجر.", show_alert=True)
         cur = db.execute("INSERT OR IGNORE INTO broken_reports(source_id,message_id,reporter_id,created_at) VALUES(?,?,?,?)",
                          (r_sid, r_mid, uid, datetime.now(timezone.utc).isoformat()))
         db.commit()
