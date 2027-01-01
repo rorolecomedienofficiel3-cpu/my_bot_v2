@@ -1159,11 +1159,12 @@ async def notify_admins_new_request(context, req_id, user_display, title):
     except Exception:
         pass
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("📩 فتح الطلبات", callback_data="admin_requests")]])
+    _ntxt, _nents = _with_title_copy_entity(
+        f"📩 طلب جديد #{req_id}\nمن: {user_display}\nالمطلوب: «{title}»\n\nافتح قسم الطلبات من لوحة الإدارة للرد عليه.\n(دوس على اسم الفلم حتى ينسخ)", title)
     for rid in recipients:
         try:
             await context.bot.send_message(
-                chat_id=rid,
-                text=f"📩 طلب جديد #{req_id}\nمن: {user_display}\nالمطلوب: «{title}»\n\nافتح قسم الطلبات من لوحة الإدارة للرد عليه.",
+                chat_id=rid, text=_ntxt, entities=_nents or None,
                 reply_markup=kb)
         except Exception as exc:
             print(f"[REQUEST NOTIFY] {rid}: {exc!r}")
@@ -1460,6 +1461,27 @@ async def _create_request(context, uid, display, title):
     db.commit()
     await notify_admins_new_request(context, req_id, display or str(uid), title)
     return req_id
+
+_SEARCH_MISS_NOTIFIED = set()
+
+async def _notify_owner_search_miss(context, uid, query):
+    """Owner's order 2026-12-30: search errors reach him so he knows.
+    One notice per distinct failed name per Baghdad day — no spam."""
+    if not OWNER_ID or uid == OWNER_ID:
+        return
+    _day = (datetime.now(timezone.utc) + timedelta(hours=3)).date().isoformat()
+    _key = (_day, normalize(query))
+    if _key in _SEARCH_MISS_NOTIFIED:
+        return
+    _SEARCH_MISS_NOTIFIED.add(_key)
+    if len(_SEARCH_MISS_NOTIFIED) > 500:
+        _SEARCH_MISS_NOTIFIED.clear(); _SEARCH_MISS_NOTIFIED.add(_key)
+    _txt, _ents = _with_title_copy_entity(
+        f"🔎 بحث ما لكه نتيجة\nالمطلوب: «{query}»\nمن المستخدم: {uid}\nإذا هذا العمل موجود بالمخزن، فهذا خطأ بحث — دزلي الاسم وأصلحه. (دوس على الاسم حتى ينسخ)", query)
+    try:
+        await context.bot.send_message(chat_id=OWNER_ID, text=_txt, entities=_ents or None)
+    except Exception as exc:
+        print(f"[SEARCH MISS NOTIFY] {exc!r}")
 
 def log_search(user_id, query, found):
     try:
@@ -2394,8 +2416,18 @@ async def check_subscription(user_id, context):
                 return False
             return True
         except Exception as exc:
-            # If Telegram cannot verify membership, fail closed rather than
-            # accidentally allowing a user to search without verification.
+            # Bot demoted/removed from the required channel (or the
+            # channel is gone): membership CANNOT be verified, and
+            # blocking everyone — even real subscribers — is the bug
+            # the owner reported 2026-12-30. That channel is skipped
+            # (fail open) until the bot is admin there again; other
+            # errors still fail closed.
+            _msg = str(exc).lower()
+            if any(k in _msg for k in ("chat not found", "bot is not a member",
+                    "not enough rights", "member list is inaccessible",
+                    "chat_admin_required", "bot was kicked", "user not found")):
+                print(f"[SUBSCRIPTION SKIP] {ch['channel_id']}: bot cannot verify ({exc!r}) — channel skipped")
+                return True
             print(f"[SUBSCRIPTION CHECK ERROR] {ch['channel_id']}: {exc!r}")
             return False
 
@@ -5100,6 +5132,39 @@ def _ai_named_store_hit(title):
     return hit
 
 
+async def _ai_search_rescue(query, uid=None):
+    """AI helps the bot MORE (owner 2026-12-30: «خلي ذكاء يساعد بوت
+    اكثر»): when plain search misses — a meaning-translated Arabic
+    name («العراب»), a foreign description, a garbled name — the AI
+    proposes the real titles it could be, each verified against the
+    store; only verified works are offered. [] without a key."""
+    if not AI_API_KEY:
+        return []
+    if uid is not None and not is_vip(uid) and ai_usage_today(uid) >= FREE_AI_DAILY:
+        return []
+    raw = await asyncio.to_thread(
+        _ai_chat_sync,
+        "مستخدم دوّر بهذا النص عن فلم أو مسلسل وما انلكى:\n"
+        f"«{query}»\n"
+        "خمّن الأعمال الحقيقية المشهورة اللي ممكن يقصدها (اسم مترجم بالمعنى، وصف، أو اسم مكتوب غلط) وأعد JSON فقط: "
+        '{"titles": [{"t": "العنوان الأصلي الإنجليزي مع سنة الإنتاج", "r": "سبب قصير"}]} '
+        "لحد ٨ أعمال حقيقية فقط، لا تخترع أسماء.")
+    parsed = _ai_json(raw) or {}
+    hits, works = [], []
+    for _item in (parsed.get("titles") or [])[:8]:
+        _t = str(_item.get("t") or _item.get("title") or "").strip() if isinstance(_item, dict) else str(_item or "").strip()
+        if len(_t) < 2:
+            continue
+        _hit = _ai_named_store_hit(_t)
+        if _hit and not any(_same_work(_hit, _w) for _w in works):
+            works.append(_hit); hits.append(_hit)
+        if len(hits) >= 5:
+            break
+    if hits and uid is not None and not is_vip(uid):
+        ai_usage_bump(uid)
+    return hits
+
+
 async def smart_recommend_ai(wish, limit=5, exclude=frozenset(), history=None, refine="", lang="ar"):
     """AI layer on top of smart_recommend (idea: taste finder wired to AI).
     1) AI reads the wish (plus this chat's earlier wishes/refinements) and
@@ -6490,7 +6555,7 @@ async def _announce_watch_kb(context, source_id, message_id):
         me = await context.bot.get_me()
         if me and me.username:
             url = f"https://t.me/{me.username}?start=get_{source_id}_{message_id}"
-            return InlineKeyboardMarkup([[InlineKeyboardButton("🎬 شاهده في البوت", url=url)]])
+            return InlineKeyboardMarkup([[InlineKeyboardButton("👉 اضغط هنا للمشاهدة", url=url, style="success")]])
     except Exception as exc:
         print(f"[ANNOUNCE] get_me failed: {exc!r}")
     return None
@@ -6568,6 +6633,12 @@ def _mark_announced(item, channel_message_id):
     db.commit()
 
 
+def _publish_channel():
+    """Channel for prepared posts: set from the panel (optional, saved
+    in settings) or the ANNOUNCE_CHANNEL_HERE file slot."""
+    return (get_setting("publish_channel", "") or "").strip() or ANNOUNCE_CHANNEL
+
+
 def _announce_page():
     back = [InlineKeyboardButton("⬅️ رجوع", callback_data="admin_home")]
     refresh = [InlineKeyboardButton("🔄 تحديث القائمة", callback_data="announce_list")]
@@ -6612,7 +6683,7 @@ _ADMIN_CALLBACK_PERMS = {
     "series_fix": "sources", "sfix_byname": "sources", "sfix_confirm": "sources", "sfix_rename": "sources", "manual_add": "sources",
     "admin_requests": "requests", "req_cleanup": "requests", "req_cleanup_confirm": "requests",
     "support_list": "support",
-    "announce_list": "announce", "ann_publish": "announce", "poster_prep": "announce", "work_link": "announce",
+    "announce_list": "announce", "ann_publish": "announce", "poster_prep": "announce", "poster_publish": "announce", "poster_set_channel": "announce", "work_link": "announce",
     "ann_edit_desc": "announce", "ann_edit_poster": "announce", "ann_hide": "announce",
     "stats": "stats", "report_now": "stats", "sub_stats": "owner",
     "notify_settings": "notify",
@@ -6688,14 +6759,17 @@ def main_admin_kb(owner=False, uid=None):
         ]
     if _ok("stats"):
         rows.append([InlineKeyboardButton("📊 إحصائيات الفهرسة",callback_data="stats")])
-    if _ok("requests"):
-        rows.append([InlineKeyboardButton("📩 طلبات الأفلام والمسلسلات",callback_data="admin_requests")])
+    # Requests are open to every supervisor, whatever their other
+    # permissions (owner's order 2026-12-30).
+    rows.append([InlineKeyboardButton("📩 طلبات الأفلام والمسلسلات",callback_data="admin_requests")])
     if _ok("support"):
         rows.append([InlineKeyboardButton("🆘 رسائل الدعم",callback_data="support_list")])
     if _ok("announce"):
         rows.append([InlineKeyboardButton("📢 نشر في قناة الجديد",callback_data="announce_list")])
-        rows.append([InlineKeyboardButton("🖼 تجهيز بوستر للنشر",callback_data="poster_prep")])
         rows.append([InlineKeyboardButton("🔗 رابط عمل مباشر",callback_data="work_link")])
+    # Prepared-post tool open to every supervisor (owner 2026-12-30),
+    # distinctive green so it stands out in the panel.
+    rows.append([InlineKeyboardButton("🖼 تجهيز منشور ونشره بالقناة",callback_data="poster_prep",style="success")])
     if _ok("notify"):
         rows.append([InlineKeyboardButton("🔔 إشعارات الدخول وVIP",callback_data="notify_settings")])
     if _ok("stats"):
@@ -7154,6 +7228,15 @@ async def search_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return await update.effective_message.reply_text(
                 _series_fix_confirm_text(pend, matches[:5], len(matches)),
                 reply_markup=_series_fix_confirm_kb())
+        if action=="set_publish_channel":
+            _ch = value.strip()
+            if not (_ch.startswith("@") or re.fullmatch(r"-100\d+", _ch)):
+                context.user_data["admin_action"] = "set_publish_channel"
+                return await update.effective_message.reply_text("اكتب يوزر القناة مثل @mychannel أو رقمها -100... فقط.")
+            set_setting("publish_channel", _ch)
+            return await update.effective_message.reply_text(
+                f"✅ قناة النشر صارت {_ch} — المنشورات الجاهزة تنشر بيها من زر «انشره بالقناة».",
+                reply_markup=main_admin_kb(is_owner(uid), uid))
         if action=="ann_edit_desc":
             prev = context.user_data.get("announce_preview")
             if not prev:
@@ -7421,7 +7504,7 @@ async def search_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if len(_cands) >= 5:
                 break
         if not _cands:
-            _cands = suggest_similar_titles(title_req)[:5]
+            _cands = suggest_similar_titles(title_req)[:5] or await _ai_search_rescue(title_req, uid)
         if _cands:
             context.user_data["pending_request_title"] = title_req
             _btns = []
@@ -7486,6 +7569,19 @@ async def search_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["wish_seen"] = [f"{r['source_id']}:{r['message_id']}" for r in recs]
         log_suggested(uid, context.user_data["wish_seen"])
         if not recs:
+            # No AI key is not a dead end: offer the store's best of
+            # the named genre, else similar store names, before any
+            # request is suggested.
+            recs = _genre_store_picks(wish, limit=5) or suggest_similar_titles(wish)[:5]
+            if recs:
+                context.user_data["wish_seen"] = [f"{r['source_id']}:{r['message_id']}" for r in recs]
+                _lines = [tr(uid, "wish_head", wish=wish)]
+                for i, r in enumerate(recs, 1):
+                    _lines.append(f"{i}. 🎬 {r['title'][:60]}")
+                _lines.append(tr(uid, "wish_pick"))
+                _btns = [[InlineKeyboardButton(f"🎬 {r['title'][:44]}", callback_data=f"open:{r['source_id']}:{r['message_id']}")] for r in recs]
+                _btns.append([InlineKeyboardButton("⬅️ القائمة", callback_data="user_menu")])
+                return await update.effective_message.reply_text("\n".join(_lines), reply_markup=InlineKeyboardMarkup(_btns))
             return await update.effective_message.reply_text(
                 tr(uid, "wish_none"),
                 reply_markup=_request_this_kb())
@@ -7629,7 +7725,19 @@ async def search_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _picks = _genre_store_picks(query)
         if _picks:
             return await _present_genre_picks(update, context, uid, query, _picks)
+        _ai_hits = await _ai_search_rescue(query, uid)
+        if _ai_hits:
+            log_search(uid, query, 1)
+            _btns = []
+            for _c in _ai_hits:
+                _t, _cb = _trend_open(_c)
+                _btns.append([InlineKeyboardButton(f"🎬 {_display_title(_t)[:44]}", callback_data=_cb)])
+            _btns.append([InlineKeyboardButton("⬅️ القائمة", callback_data="user_menu")])
+            return await update.effective_message.reply_text(
+                f"🤖 ما لكيت «{query}» بالاسم، بس الذكاء يقترح هاي الأعمال من المكتبة — إذا واحد منها المقصود دوسه:",
+                reply_markup=InlineKeyboardMarkup(_btns))
         context.user_data["last_failed_query"] = query
+        await _notify_owner_search_miss(context, uid, query)
         return await update.effective_message.reply_text(
             tr(uid, "no_results"),
             reply_markup=_request_this_kb())
@@ -7645,7 +7753,19 @@ async def search_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _picks = _genre_store_picks(query)
         if _picks:
             return await _present_genre_picks(update, context, uid, query, _picks)
+    _ai_hits = await _ai_search_rescue(query, uid)
+    if _ai_hits:
+        log_search(uid, query, 1)
+        _btns = []
+        for _c in _ai_hits:
+            _t, _cb = _trend_open(_c)
+            _btns.append([InlineKeyboardButton(f"🎬 {_display_title(_t)[:44]}", callback_data=_cb)])
+        _btns.append([InlineKeyboardButton("⬅️ القائمة", callback_data="user_menu")])
+        return await update.effective_message.reply_text(
+            f"🤖 ما لكيت «{query}» بالاسم، بس الذكاء يقترح هاي الأعمال من المكتبة — إذا واحد منها المقصود دوسه:",
+            reply_markup=InlineKeyboardMarkup(_btns))
     context.user_data["last_failed_query"] = query
+    await _notify_owner_search_miss(context, uid, query)
     return await update.effective_message.reply_text(
         tr(uid, "no_sure"),
         reply_markup=_request_this_kb())
@@ -7836,9 +7956,6 @@ async def _poster_prep_photo(update, context):
     uid = update.effective_user.id if update.effective_user else None
     if not uid or not is_admin(uid) or not context.user_data.get("poster_prep_wait"):
         return False
-    if not has_perm(uid, "announce"):
-        context.user_data.pop("poster_prep_wait", None)
-        return False
     msg = update.effective_message
     photos = getattr(msg, "photo", None) or []
     if not photos:
@@ -7850,16 +7967,38 @@ async def _poster_prep_photo(update, context):
         return True
     context.user_data.pop("poster_prep_wait", None)
     desc = await _poster_prep_description(name)
-    if desc:
-        text = f"🎬 {name}\n\n{desc}"
-    else:
-        text = f"🎬 {name}\n\n(ما لكيت وصفًا جاهزًا لهذا العمل — أضف الوصف بنفسك قبل النشر.)"
+    # Screenshot layout (owner 2026-12-30): فيلم: الاسم (السنة) /
+    # التقييم / النوع #هاشتاغ / القصة / للمشاهدة ادخل للبوت، and the
+    # film itself is pulled from the store for the direct watch link.
+    hit = _named_title_hit(name)
+    store_cap = ""
+    if hit:
+        _r = db.execute("SELECT caption FROM messages WHERE source_id=? AND message_id=?",
+                        (hit["source_id"], hit["message_id"])).fetchone()
+        store_cap = (_r[0] if _r else "") or ""
+    _year_m = re.search(r"\b(19\d{2}|20\d{2})\b", name + " " + store_cap)
+    _rate_m = re.search(r"(?:التقييم|⭐)\s*:?\s*(\d+(?:\.\d+)?)", store_cap + " " + caption)
+    _gm = re.search(r"النوع\s*:\s*(.+)", store_cap)
+    _genres = [g.strip(" #•·") for g in re.split(r"[•·,،/]", _gm.group(1)) if g.strip(" #•·")][:3] if _gm else _detect_genres(store_cap + " " + name)
+    _lines = [f"🎬 فيلم : {name}" + (f"\n( {_year_m.group(1)} )" if _year_m else "")]
+    if _rate_m:
+        _lines.append(f"⭐ التقييم: {_rate_m.group(1)}")
+    if _genres:
+        _lines.append("📺 النوع: " + " • ".join("#" + g.replace(" ", "_") for g in _genres[:3]))
+    _lines.append("📁 القصة:")
+    _lines.append(desc if desc else "(ما لكيت وصفًا جاهزًا لهذا العمل — أضف الوصف بنفسك قبل النشر.)")
+    _lines.append("🎬 للمشاهدة : ادخل للبوت لعرض الفيلم ⬇️")
+    text = "\n".join(_lines)
+    photo_id = getattr(photos[-1], "file_id", None)
+    context.user_data["poster_ready"] = {"name": name, "text": text, "photo_id": photo_id,
+                                         "hit": (hit["source_id"], hit["message_id"]) if hit else None}
     kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🖼 جهّز بوستر ثاني", callback_data="poster_prep")],
+        [InlineKeyboardButton("📢 انشره بالقناة", callback_data="poster_publish", style="success")],
+        [InlineKeyboardButton("📺 تحديد قناة النشر", callback_data="poster_set_channel")],
+        [InlineKeyboardButton("🖼 جهّز منشور ثاني", callback_data="poster_prep")],
         [InlineKeyboardButton("⬅️ لوحة الإدارة", callback_data="admin_home")]])
     # Telegram caps photo captions at 1024 chars: a longer description
     # rides as a follow-up text under the poster so nothing is cut.
-    photo_id = getattr(photos[-1], "file_id", None)
     if photo_id and _u16len(text) <= 1024:
         nt, ents = _with_title_copy_entity(text, name)
         await context.bot.send_photo(update.effective_chat.id, photo=photo_id,
@@ -7930,6 +8069,13 @@ async def series_fix_media_handler(update, context):
 
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
+    # Buttons pressed inside a group/channel: stay silent (no spam).
+    if q.message is not None and getattr(getattr(q.message, "chat", None), "type", "private") != "private":
+        try:
+            await q.answer()
+        except Exception:
+            pass
+        return
     data = q.data or ""
     uid = q.from_user.id
     # Keep everyone who interacts with the bot in the broadcast recipient list.
@@ -8412,6 +8558,32 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             _junk = _request_junk_reason(title_req)
             if _junk:
                 return await q.message.reply_text(_junk, reply_markup=user_menu_kb())
+            # Search first, register only a true miss (owner 2026-12-30):
+            # a confident/exact store hit is delivered at once, close
+            # works are offered, and only then may the request register.
+            _res = search_movies(title_req)
+            _qg = _movie_group_key(title_req)
+            _exact = next((r for r in _res if _qg and _group_keys_match(_movie_group_key(r.get("title", "")), _qg)), None)
+            _best = _res[0] if _res else None
+            _conf = bool(_best and (_best.get("score", 0) >= 0.78 or _best.get("typo")))
+            _rival = bool(_conf and any(not _same_work(r, _best) and r.get("score", 0) >= _best.get("score", 0) - 0.04 and r.get("score", 0) >= 0.50 for r in _res[1:]))
+            if _exact or (_conf and not _rival):
+                _pick = _exact or _best
+                log_search(uid, title_req, 1)
+                await q.message.reply_text(f"🎬 «{title_req}» موجود أصلًا في المكتبة — دزيته لك:")
+                return await deliver_movie(q.message.chat_id, _pick["source_id"], _pick["message_id"], context, uid, direct=True)
+            _cands = [r for r in _res if r.get("score", 0) >= 0.45][:5] or suggest_similar_titles(title_req)[:5]
+            if _cands:
+                context.user_data["pending_request_title"] = title_req
+                _btns = []
+                for _c in _cands:
+                    _t, _cb = _trend_open(_c)
+                    _btns.append([InlineKeyboardButton(f"🎬 {_display_title(_t)[:44]}", callback_data=_cb)])
+                _btns.append([InlineKeyboardButton("📩 لا — سجّل طلبي بهذا الاسم", callback_data="req_register_anyway")])
+                _btns.append([InlineKeyboardButton("⬅️ القائمة", callback_data="user_menu")])
+                return await q.message.reply_text(
+                    f"🔎 قبل ما أسجّل طلبك: لكيت أعمال قريبة من «{title_req}» بالمكتبة.\nإذا واحد منها هو المقصود دوسه ويوصلك فورًا، وإلا دوس زر التسجيل وأرسل طلبك للإدارة مثل ما كتبته:",
+                    reply_markup=InlineKeyboardMarkup(_btns))
             user_obj = q.from_user
             display = (getattr(user_obj, "first_name", "") or "").strip()
             if getattr(user_obj, "username", None):
@@ -8456,12 +8628,12 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 break
     if _perm == "owner" and not is_owner(uid):
         return await q.message.reply_text("🔒 هذا القسم للمالك فقط.")
-    if _perm and _perm != "owner" and not has_perm(uid, _perm):
+    if _perm and _perm not in ("owner", "requests") and data not in ("poster_prep", "poster_publish", "poster_set_channel") and not has_perm(uid, _perm):
         return await q.message.reply_text("🚫 ما عندك هاي الصلاحية — المالك يحدد صلاحيات كل مشرف من «إدارة المشرفين».")
     if data=="poster_prep":
         context.user_data["poster_prep_wait"] = 1
         return await q.edit_message_text(
-            "🖼 تجهيز بوستر للنشر\n\nدز صورة البوستر هنا، واكتب اسم الفلم بكابشن الصورة.\nيرجع لك البوت البوستر نفسه وبيه النص الجاهز للنشر: الاسم ينسخ بدوسة وحدة، وتحته الوصف — وإذا الفلم ما بيه وصف بالمخزن، يحاول البوت يجيب له وصف (ويكيبيديا / ذكاء).",
+            "🖼 تجهيز منشور ونشره بالقناة\n\nدز بوست الفلم هنا (صورة البوستر واسم الفلم بكابشنها) — البوت يجهز المنشور بنفس شكل القنوات: الاسم والسنة والتقييم والنوع والقصة، ويسحب الفلم من المخزن حتى يحط زر «اضغط هنا للمشاهدة» برابط مباشر.\nوبعدها دوس «انشره بالقناة» وينشره بقناتك (تحددها مرة وحدة من زر «تحديد قناة النشر» — اختياري).",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ رجوع",callback_data="admin_home")]]))
     if data=="work_link":
         if not is_admin(uid):
@@ -8518,6 +8690,37 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _reset_series_overrides_cache()
         text_f, kb_f = _series_fix_page()
         return await q.edit_message_text(text_f, reply_markup=kb_f)
+    if data=="poster_set_channel":
+        context.user_data["admin_action"] = "set_publish_channel"
+        _cur = _publish_channel()
+        return await q.message.reply_text(
+            "📺 دز يوزر قناة النشر مثل @mychannel أو رقمها -100... (لازم البوت يكون مشرف بيها بصلاحية نشر).\n"
+            + (f"القناة الحالية: {_cur}" if _cur else "ما محددة قناة بعد — النشر يقف لحد ما تحددها."),
+            reply_markup=cancel_kb())
+    if data=="poster_publish":
+        ready = context.user_data.get("poster_ready")
+        if not ready:
+            return await q.message.reply_text("انتهى المنشور الجاهز — جهّز منشورًا جديدًا من اللوحة.")
+        channel = _publish_channel()
+        if not channel:
+            return await q.message.reply_text("ما محددة قناة نشر بعد — دوس «تحديد قناة النشر» وحط قناتك مرة وحدة.",
+                                              reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📺 تحديد قناة النشر", callback_data="poster_set_channel", style="success")]]))
+        kb_watch = None
+        if ready.get("hit"):
+            kb_watch = await _announce_watch_kb(context, ready["hit"][0], ready["hit"][1])
+        try:
+            if ready.get("photo_id"):
+                _cap, _ents = _with_title_copy_entity(ready["text"][:1024], ready["name"])
+                await context.bot.send_photo(chat_id=channel, photo=ready["photo_id"],
+                                             caption=_cap, caption_entities=_ents, reply_markup=kb_watch)
+            else:
+                _t, _ents = _with_title_copy_entity(ready["text"][:4096], ready["name"])
+                await context.bot.send_message(chat_id=channel, text=_t, entities=_ents, reply_markup=kb_watch)
+        except Exception as exc:
+            return await q.message.reply_text(f"تعذر النشر بالقناة: {exc}\nتأكد أن البوت مشرف بالقناة بصلاحية نشر وأن يوزرها صحيح.")
+        context.user_data.pop("poster_ready", None)
+        return await q.message.reply_text(f"✅ نُشر المنشور بقناة {channel} ويا زر المشاهدة المباشر.",
+                                          reply_markup=main_admin_kb(is_owner(uid), uid))
     if data=="announce_list":
         text_a, kb_a = _announce_page()
         return await q.edit_message_text(text_a, reply_markup=kb_a)
@@ -9068,13 +9271,13 @@ async def main():
         print("[تنبيه] لا توجد جلسة فهرسة محفوظة: أول تشغيل يجب أن يكون على جهازك حتى تسجل دخول حساب الفهرسة برقم الهاتف مرة واحدة. ضع ملف الجلسة movie_reader_session_v2.session بجانب البوت إذا نقلته لجهاز ثانٍ.")
     await connect_reader_resilient()
     app=Application.builder().token(BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start",start)); app.add_handler(CommandHandler("admin",admin_command)); app.add_handler(CommandHandler("help",help_command))
-    app.add_handler(CommandHandler("language",language_command))
-    app.add_handler(CommandHandler("support",support_command))
+    app.add_handler(CommandHandler("start",start,filters=filters.ChatType.PRIVATE)); app.add_handler(CommandHandler("admin",admin_command,filters=filters.ChatType.PRIVATE)); app.add_handler(CommandHandler("help",help_command,filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("language",language_command,filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("support",support_command,filters=filters.ChatType.PRIVATE))
     app.add_handler(CallbackQueryHandler(callbacks))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,search_handler))
-    app.add_handler(MessageHandler(filters.PHOTO,announce_poster_photo_handler))
-    app.add_handler(MessageHandler(filters.VIDEO | filters.Document.ALL,series_fix_media_handler))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,search_handler))
+    app.add_handler(MessageHandler(filters.PHOTO & filters.ChatType.PRIVATE,announce_poster_photo_handler))
+    app.add_handler(MessageHandler((filters.VIDEO | filters.Document.ALL) & filters.ChatType.PRIVATE,series_fix_media_handler))
     app.add_handler(PreCheckoutQueryHandler(vip_precheckout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT,vip_payment_success))
     app.add_error_handler(error_handler)
